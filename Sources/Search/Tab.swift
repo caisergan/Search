@@ -1510,6 +1510,14 @@ final class Tab: ObservableObject, Identifiable {
             let records = await store.dataRecords(ofTypes: types).filter { $0.displayName == site }
             if !records.isEmpty { await store.removeData(ofTypes: types, for: records) }
             guard let self, self.loadGeneration == token, self.built === view, view.url == page else { return }
+            self.reader = false
+            // Hard Reload / Empty Cache and Reload on a page that kept crashing:
+            // there is no live process behind the view, so reload by address.
+            if self.dead, let address = self.address {
+                self.failure = nil
+                self.loadAndVerify(address)
+                return
+            }
             self.loadGeneration &+= 1
             then(view)
         }
@@ -1558,6 +1566,7 @@ final class Tab: ObservableObject, Identifiable {
         watch = []
         ears.stop()
         noisy = false
+        let hadScreen = capture.screen != .none
         if capture.any { capture = Capture() }
         guard let web = built else { return }
         built = nil
@@ -1578,6 +1587,11 @@ final class Tab: ObservableObject, Identifiable {
         web.closeAllMediaPresentations(completionHandler: nil)
         web.setCameraCaptureState(.none, completionHandler: nil)
         web.setMicrophoneCaptureState(.none, completionHandler: nil)
+        let setDisplay = NSSelectorFromString("_setDisplayCaptureState:completionHandler:")
+        if hadScreen, web.responds(to: setDisplay) {
+            typealias Write = @convention(c) (AnyObject, Selector, Int, @escaping @convention(block) () -> Void) -> Void
+            unsafeBitCast(web.method(for: setDisplay), to: Write.self)(web, setDisplay, WKMediaCaptureState.none.rawValue, {})
+        }
         web.navigationDelegate = nil
         web.uiDelegate = nil
         web.removeFromSuperview()
