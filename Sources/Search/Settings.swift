@@ -412,8 +412,11 @@ struct SettingsPanel: View {
                 Segmented(options: Glyph.allCases.map { ($0, $0.title) }, selection: $prefs.glyph)
             }
             Rule()
-            Line("Open new tabs", "Where ⌘T puts a new tab in the row. Pinned tabs stay first") {
-                Picker("", selection: $prefs.newTabSpot) {
+            Line("Open new tabs", newTabSpotDetail) {
+                Picker("", selection: Binding(
+                    get: { prefs.newTabSpot },
+                    set: { spot in withAnimation(Motion.settle) { prefs.newTabSpot = spot } }
+                )) {
                     ForEach(NewTabSpot.allCases) { spot in
                         Text(spot.title).tag(spot)
                     }
@@ -479,6 +482,13 @@ struct SettingsPanel: View {
                 Switch(on: $prefs.usesSpaces)
             }
         }
+    }
+
+    private var newTabSpotDetail: String {
+        if prefs.newTabSpot == .top {
+            return "Every new tab — ⌘T, + and links opened in a new tab — opens directly below pinned tabs, above tab groups."
+        }
+        return "Where ⌘T puts a new tab in the row. Pinned tabs stay first; At the top also opens links directly below pinned tabs, above tab groups."
     }
 
     /// ⌘-click and ⇧⌘-click between them: one goes to the tab, the other

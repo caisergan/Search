@@ -203,9 +203,9 @@ enum ZoomSpot: String, CaseIterable, Identifiable {
     }
 }
 
-/// Where ⌘T puts the tab it makes: at the end of the row unless asked for
-/// somewhere else. Never among the pinned ones — the top is the first place
-/// after them.
+/// Where new tabs open: at the end of the row unless asked for somewhere
+/// else. Never among the pinned ones — at the top opens every new tab
+/// directly below the pinned ones, above any tab groups.
 enum NewTabSpot: String, CaseIterable, Identifiable {
     case top, bottom, under, over
 
