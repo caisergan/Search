@@ -490,9 +490,9 @@ struct SettingsPanel: View {
 
     private var newTabSpotDetail: String {
         if prefs.newTabSpot == .top {
-            return "Every new tab — ⌘T, + and links opened in a new tab — opens directly below pinned tabs, above tab groups."
+            return "Every new tab — ⌘T, +, links and agent tabs — opens directly below pinned tabs, above tab groups."
         }
-        return "Where ⌘T puts a new tab in the row. Pinned tabs stay first; At the top also opens links directly below pinned tabs, above tab groups."
+        return "Where every new tab — ⌘T, +, links and agent tabs — opens in the row. Pinned tabs stay first; At the top also puts tabs above tab groups."
     }
 
     /// ⌘-click and ⇧⌘-click between them: one goes to the tab, the other

@@ -2005,9 +2005,9 @@ final class Browser: NSObject, ObservableObject {
         let tab = tab(going: url, from: source)
         let placed = atEnd || index != nil
         let destination = index.map { min(max(0, $0), tabs.count) }
-            ?? (atEnd ? freeRange.upperBound : slot(under: (source ?? active)?.id))
+            ?? newTabSlot(from: atEnd ? nil : (source ?? active)?.id)
         tabs.insert(tab, at: destination)
-        tab.parent = placed || freeFirst ? nil : source?.id
+        tab.parent = !placed && prefs.newTabSpot == .under ? source?.id : nil
         tab.go(to: url)
         if foreground {
             leaving()
@@ -2083,26 +2083,14 @@ final class Browser: NSObject, ObservableObject {
             }
             withTransaction(still) {
                 leaving()
-                tabs.insert(glance.tab, at: slot(under: glance.from))
+                if prefs.newTabSpot != .under { glance.tab.parent = nil }
+                tabs.insert(glance.tab, at: newTabSlot(from: glance.from))
                 activeID = glance.tab.id
                 editing = false
                 typed = ""
             }
             rememberSession()
         }
-    }
-
-    /// Where a tab opened from `source` goes: straight under it, after any
-    /// opened from it before that still sit there, as in Chrome — three links
-    /// opened one after another read in the order they were opened. From a
-    /// pinned tab, at the head of the ordinary ones. When Settings puts new
-    /// tabs at the top, every new tab lands directly below the pinned ones.
-    private func slot(under source: Tab.ID?) -> Int {
-        if freeFirst { return freeStart }
-        guard let source, let here = tabs.firstIndex(where: { $0.id == source }) else { return freeRange.upperBound }
-        var at = max(here + 1, freeStart)
-        while at < freeRange.upperBound, tabs[at].parent == source { at += 1 }
-        return at
     }
 
     /// An extension's page sending its own tab to a website — 1Password's
@@ -2163,8 +2151,8 @@ final class Browser: NSObject, ObservableObject {
         return Extensions.shared.controller.extensionContext(for: url)?.webViewConfiguration
     }
 
-    /// A page for the bench: at the end of the row, behind whatever you are
-    /// looking at, and marked as not yours.
+    /// A page for the bench or Claude: behind whatever you are looking at,
+    /// placed where Settings puts new tabs, and marked as not yours.
     @discardableResult
     func benchOpen(_ url: URL, userAgent: String? = nil, privately: Bool = false) -> Tab {
         let url = Browser.page(url)
@@ -2181,7 +2169,7 @@ final class Browser: NSObject, ObservableObject {
         let tab = Tab(shy: privately, bench: true, configuration: fresh ?? own ?? Browser.extensionConfiguration(for: url))
         prepare(tab)
         if let userAgent { tab.web.customUserAgent = userAgent }
-        tabs.insert(tab, at: freeRange.upperBound)
+        tabs.insert(tab, at: newTabSlot())
         tab.go(to: url)
         return tab
     }
@@ -2267,12 +2255,22 @@ final class Browser: NSObject, ObservableObject {
             return
         }
         var first: Tab?
+        var unpinnedOffset = 0
         for page in found {
             let tab = Tab()
             prepare(tab)
             tab.restore(url: page.url, title: page.title)
             tab.kept = page.pinned
-            tabs.insert(tab, at: page.pinned ? block(.kept).upperBound : tabs.count)
+            if page.pinned {
+                tabs.insert(tab, at: block(.kept).upperBound)
+            } else {
+                let base = newTabSlot()
+                let at = (prefs.newTabSpot == .top || prefs.newTabSpot == .under)
+                    ? min(base + unpinnedOffset, freeRange.upperBound)
+                    : base
+                tabs.insert(tab, at: at)
+                unpinnedOffset += 1
+            }
             first = first ?? tab
         }
         if let first {
@@ -2377,15 +2375,9 @@ final class Browser: NSObject, ObservableObject {
         activeID = active ?? row.first?.id
     }
 
-    /// Where a new tab goes: beside the tab you are on — or directly below the
-    /// pinned ones when Settings puts new tabs at the top. Never among the
-    /// pins, which a new tab isn't one of: from a pin, it comes first after
-    /// them. A link from another app, with a pin in front, landed between two
-    /// (#219).
+    /// Where a new tab goes, by Settings (see `newTabSlot(from:)`).
     func placeForNew() -> Int {
-        if freeFirst { return freeStart }
-        guard let here = tabs.firstIndex(where: { $0.id == activeID }) else { return freeRange.upperBound }
-        return max(here + 1, groups.isEmpty ? pinnedCount : freeStart)
+        newTabSlot()
     }
 
     /// A tab made outside the row — a peek being kept — put in it at `index`.
@@ -2397,23 +2389,31 @@ final class Browser: NSObject, ObservableObject {
 
     private func adopt(_ tab: Tab, at index: Int? = nil) {
         prepare(tab)
-        tabs.insert(tab, at: index.map { min(max(0, $0), tabs.count) } ?? freeRange.upperBound)
+        tabs.insert(tab, at: index.map { min(max(0, $0), tabs.count) } ?? newTabSlot())
         if activeID == nil { activeID = tab.id }
     }
 
-    /// Where ⌘T's tab goes, by Settings: the top or bottom of the ordinary
-    /// tabs, or just under or over the one you are on. Never among the pins —
-    /// from a pinned tab, under and over both mean first after them.
-    func newTabSlot() -> Int {
-        let start = freeStart
-        guard let here = tabs.firstIndex(where: { $0.id == activeID }) else {
-            return prefs.newTabSpot == .top ? start : tabs.count
-        }
+    /// Where every new tab goes, by Settings: directly below the pinned ones
+    /// (above any tab groups), at the bottom of the row, or just under or over
+    /// `source` (the active tab when none is given). Never among the pins or
+    /// groups — from a pinned or grouped tab, under and over both land at the
+    /// head of the ungrouped tabs.
+    func newTabSlot(from source: Tab.ID? = nil) -> Int {
+        let range = freeRange
+        let origin = source ?? activeID
         switch prefs.newTabSpot {
-        case .top: return start
-        case .bottom: return tabs.count
-        case .under: return max(here + 1, start)
-        case .over: return max(here, start)
+        case .top:
+            return range.lowerBound
+        case .bottom:
+            return range.upperBound
+        case .under:
+            guard let origin, let here = tabs.firstIndex(where: { $0.id == origin }) else { return range.upperBound }
+            var at = max(here + 1, range.lowerBound)
+            while at < range.upperBound, tabs[at].parent == origin { at += 1 }
+            return min(at, range.upperBound)
+        case .over:
+            guard let origin, let here = tabs.firstIndex(where: { $0.id == origin }) else { return range.upperBound }
+            return min(max(here, range.lowerBound), range.upperBound)
         }
     }
 
@@ -3095,9 +3095,9 @@ extension Browser: WKNavigationDelegate, WKUIDelegate {
             // one's window is private as well, as from any private tab.
             let tab = Tab(shy: opener.shy, bench: true, configuration: configuration)
             prepare(tab)
-            tabs.insert(tab, at: freeRange.upperBound)
+            tabs.insert(tab, at: newTabSlot(from: opener.id))
             tab.opener = opener.id
-            tab.parent = opener.id
+            tab.parent = prefs.newTabSpot == .under ? opener.id : nil
             Agent.popups.append((opener.id, tab.id))
             if let url = action.request.url { tab.setAddressOptimistically(url) }
             let web = tab.web
@@ -3108,10 +3108,9 @@ extension Browser: WKNavigationDelegate, WKUIDelegate {
         tab.popup = windowFeatures.width != nil || windowFeatures.height != nil
             || windowFeatures.toolbarsVisibility?.boolValue == false
         prepare(tab)
-        // Under the tab it came from, not at the end of the row.
-        tabs.insert(tab, at: slot(under: from))
+        tabs.insert(tab, at: newTabSlot(from: from))
         tab.opener = from
-        tab.parent = from
+        tab.parent = prefs.newTabSpot == .under ? from : nil
         // Opened from Claude's, it is Claude's still, and Claude hears of it
         // with its next answer.
         if let opener, opener.bench { Agent.popups.append((opener.id, tab.id)) }

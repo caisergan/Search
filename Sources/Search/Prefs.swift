@@ -204,8 +204,9 @@ enum ZoomSpot: String, CaseIterable, Identifiable {
 }
 
 /// Where new tabs open: at the end of the row unless asked for somewhere
-/// else. Never among the pinned ones — at the top opens every new tab
-/// directly below the pinned ones, above any tab groups.
+/// else. Applies to every new tab — ⌘T, +, links and agent tabs. Never among
+/// the pinned ones — at the top puts them directly below pinned tabs, above
+/// any tab groups.
 enum NewTabSpot: String, CaseIterable, Identifiable {
     case top, bottom, under, over
 
