@@ -177,6 +177,10 @@ final class Bench {
 
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
         source.setEventHandler { [weak self] in self?.accept() }
+        // Closing `fd` in the cancel handler waits until libdispatch has
+        // detached its kqueue watch, so another open cannot reuse the number
+        // while the source still owns it (see Sync.swift).
+        source.setCancelHandler { close(fd) }
         source.resume()
         accepting = source
         listener = fd
@@ -187,7 +191,6 @@ final class Bench {
         guard running else { return }
         accepting?.cancel()
         accepting = nil
-        close(listener)
         listener = -1
         unlink(Bench.socket.path)
         clients.values.forEach { $0.drop() }
@@ -202,6 +205,7 @@ final class Bench {
     }
 
     private func accept() {
+        guard listener >= 0 else { return }
         let fd = Darwin.accept(listener, nil, nil)
         guard fd >= 0 else { return }
         // Only this user. The file mode already says so; this says it again,
@@ -262,10 +266,16 @@ final class Bench {
             fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
             source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
             source.setEventHandler { [weak self] in self?.read() }
+            source.setCancelHandler { close(fd) }
             source.resume()
         }
 
+        deinit {
+            if !source.isCancelled { source.cancel() }
+        }
+
         private func read() {
+            guard !closed else { return }
             var chunk = [UInt8](repeating: 0, count: 65536)
             let count = Darwin.read(fd, &chunk, chunk.count)
             if count <= 0 {
@@ -301,29 +311,52 @@ final class Bench {
         private func say(_ answer: [String: Any]) {
             guard !answered, !closed else { return }
             answered = true
-            var out = (try? JSONSerialization.data(withJSONObject: answer)) ?? Data("{\"error\":\"unwritable answer\"}".utf8)
+            // Check validity first: `JSONSerialization.data` throws an
+            // uncatchable ObjC `NSInvalidArgumentException` on NaN or
+            // Infinity (such as from JavaScript or a null CGRect).
+            let fallback = Data("{\"error\":\"unwritable answer\"}".utf8)
+            var out = JSONSerialization.isValidJSONObject(answer)
+                ? ((try? JSONSerialization.data(withJSONObject: answer)) ?? fallback)
+                : fallback
             out.append(0x0A)
             out.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
                 var sent = 0
+                var waits = 0
                 while sent < raw.count {
-                    let n = write(fd, raw.baseAddress! + sent, raw.count - sent)
-                    if n <= 0 {
-                        if errno == EAGAIN { usleep(2000); continue }
-                        break
+                    let n = Darwin.write(fd, base + sent, raw.count - sent)
+                    if n > 0 {
+                        sent += n
+                        continue
                     }
-                    sent += n
+                    // A zero write does not set `errno`; stop rather than read
+                    // a stale error, and bound EAGAIN retries so a stalled
+                    // peer cannot freeze the main thread.
+                    if n == 0 { break }
+                    let err = errno
+                    if err == EINTR, waits < 250 {
+                        waits += 1
+                        continue
+                    }
+                    if (err == EAGAIN || err == EWOULDBLOCK), waits < 250 {
+                        waits += 1
+                        usleep(2000)
+                        continue
+                    }
+                    break
                 }
             }
             drop()
         }
 
         /// Once: the descriptor's number may be another file's after it.
+        /// Closing happens in the source's cancel handler once libdispatch
+        /// finishes tearing down its watch.
         func drop() {
             guard !closed else { return }
             closed = true
             ticket.cancel()
             if !source.isCancelled { source.cancel() }
-            close(fd)
             gone(fd)
         }
     }
@@ -2375,10 +2408,9 @@ final class Bench {
                     "id": item.id, "name": item.name, "version": item.version, "enabled": item.enabled,
                     "loaded": context != nil,
                     "base": context?.baseURL.absoluteString ?? "",
-                    "errors": (context?.errors ?? []).map { error in
-                        let e = error as NSError
-                        let under = (e.userInfo[NSUnderlyingErrorKey] as? NSError).map { " ← \($0.localizedDescription) \($0.userInfo)" } ?? ""
-                        return e.localizedDescription + under + (e.userInfo.isEmpty ? "" : " \(e.userInfo.filter { $0.key != NSLocalizedDescriptionKey && $0.key != NSUnderlyingErrorKey })")
+                    "errors": (context.map(Extensions.errors(of:)) ?? []).map { e in
+                        let under = Extensions.errors(in: [e.userInfo[NSUnderlyingErrorKey]].compactMap { $0 } as NSArray).first.map { " ← \($0.text) \($0.userInfo)" } ?? ""
+                        return e.text + under + (e.userInfo.isEmpty ? "" : " \(e.userInfo.filter { $0.key != NSLocalizedDescriptionKey && $0.key != NSUnderlyingErrorKey })")
                     },
                     "reported": extensions.errors[item.id] ?? [],
                     "action": action?.label ?? "", "badge": action?.badgeText ?? "",
