@@ -877,7 +877,8 @@ extension Bench {
     /// far. A script's round trip behind each step keeps them in order.
     private func settle(_ steps: [Step], on web: WKWebView, _ done: @escaping () -> Void) {
         guard let first = steps.first else { done(); return }
-        first {
+        first { [weak self] in
+            guard self != nil else { return }
             web.evaluateJavaScript("0") { [weak self] _, _ in
                 MainActor.assumeIsolated { self?.settle(Array(steps.dropFirst()), on: web, done) }
             }
@@ -1912,7 +1913,7 @@ extension Agent {
         let done: @convention(block) (AnyObject?) -> Void = { root in
             MainActor.assumeIsolated {
                 var found: [(alias: String, info: WKFrameInfo)] = []
-                func origin(_ o: WKSecurityOrigin) -> String { "\(o.`protocol`)://\(o.host):\(o.port)" }
+                @MainActor func origin(_ o: WKSecurityOrigin) -> String { "\(o.`protocol`)://\(o.host):\(o.port)" }
                 @MainActor func walk(_ node: NSObject?, parent: String?) {
                     guard let info = kvc(node, "info") as? WKFrameInfo else { return }
                     let here = origin(info.securityOrigin)
