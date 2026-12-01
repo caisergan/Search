@@ -1257,6 +1257,11 @@ final class Browser: NSObject, ObservableObject {
     /// macOS saying memory is short. See Sleep.swift.
     var dozing: Timer?
     var pressure: DispatchSourceMemoryPressure?
+    /// Tabs whose sleep is already under way, and how many Retina snapshots
+    /// are in flight, so memory-pressure bursts don't pile work on the same
+    /// tab or spike allocations ahead of jetsam.
+    var sleeping: Set<Tab.ID> = []
+    var snapshotting = 0
     /// The Chrome Web Store's pages, told when installs come and go. See StoreRelay.swift.
     var storeWatch: AnyCancellable?
     private var hush: DispatchWorkItem?
@@ -1317,7 +1322,7 @@ final class Browser: NSObject, ObservableObject {
         // the one that happened to ask for it.
         Favicons.shared.arrived = { [weak self] host, image in
             guard let self else { return }
-            for tab in tabs where tab.address?.host()?.lowercased() == host {
+            for tab in tabs + parkedTabs where tab.address?.host()?.lowercased() == host {
                 tab.icon = image
             }
         }
@@ -1707,6 +1712,7 @@ final class Browser: NSObject, ObservableObject {
         tabs[index] = page
         page.go(to: url)
         if activeID == tab.id { activeID = page.id; editing = false }
+        tab.close()
     }
 
     func select(_ tab: Tab) {
@@ -3243,7 +3249,7 @@ extension Browser: WKNavigationDelegate, WKUIDelegate {
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         Launch.mark("firstCommit")
-        guard let tab = tab(for: webView) else { return }
+        guard let tab = anyTab(for: webView) else { return }
         // A new document: whatever was full screen in the window went with the old one.
         tab.fullscreenGone()
         if tab.id == activeID {
@@ -3252,6 +3258,7 @@ extension Browser: WKNavigationDelegate, WKUIDelegate {
         }
         tab.failure = nil
         tab.typing = false
+        tab.navigationCommitted(webView.url)
         // Whatever you last set this site to, before it draws a single frame
         // at the wrong size.
         tab.applyRememberedZoom()
@@ -3279,11 +3286,18 @@ extension Browser: WKNavigationDelegate, WKUIDelegate {
     /// rules are compiled into carry the extension's id, and the extension
     /// hears of it from Search (see Extensions.blocked); the ad blocker's
     /// own list is Search's and needs nobody told.
+    ///
+    /// WebKit may pass nil for the URL (a malformed blocked subresource or
+    /// beacon) or the other arguments; non-optional Swift parameters would
+    /// trap in the Objective-C bridging thunk before this body ever ran.
     @objc(_webView:contentRuleListWithIdentifier:performedAction:forURL:)
-    func webView(_ webView: WKWebView, contentRuleListWithIdentifier identifier: String, performedAction action: NSObject, forURL url: URL) {
-        guard action.responds(to: NSSelectorFromString("blockedLoad")),
+    func webView(_ webView: WKWebView, contentRuleListWithIdentifier identifier: NSString?, performedAction action: NSObject?, forURL url: NSURL?) {
+        guard let identifier = identifier as String?,
+              let action,
+              let url = url as URL?,
+              action.responds(to: NSSelectorFromString("blockedLoad")),
               action.value(forKey: "blockedLoad") as? Bool == true,
-              let tab = tab(for: webView)
+              let tab = anyTab(for: webView)
         else { return }
         if #available(macOS 15.4, *) { Extensions.shared.blocked(url, by: identifier, in: tab) }
     }
@@ -3302,7 +3316,7 @@ extension Browser: WKNavigationDelegate, WKUIDelegate {
         // A page with nothing to lay out never has a first frame. Done is
         // done, and it is shown.
         (webView as? PageView)?.showFirstFrame()
-        guard let tab = tab(for: webView), let url = tab.address else { return }
+        guard let tab = anyTab(for: webView), let url = tab.address else { return }
         tab.uncover()
         tellStore(tab)
         // A page that arrived after a password went out: did the sign-in take?
@@ -3325,7 +3339,7 @@ extension Browser: WKNavigationDelegate, WKUIDelegate {
     }
 
     private func fail(_ webView: WKWebView, _ error: Error) {
-        tab(for: webView)?.uncover()
+        anyTab(for: webView)?.uncover()
         let nsError = error as NSError
         let code = nsError.code
         // Cancelled is not a failure: it's what a redirect, a stopped load, or
@@ -3343,7 +3357,7 @@ extension Browser: WKNavigationDelegate, WKUIDelegate {
         // the page is already in. Answered as a failure, "The page didn't
         // load" stood over a video that was playing under it.
         guard !(nsError.domain == "WebKitErrorDomain" && code == 204) else { return }
-        tab(for: webView)?.failure = message(for: code)
+        anyTab(for: webView)?.failure = message(for: code)
     }
 
     private func message(for code: Int) -> String {
@@ -3366,5 +3380,14 @@ extension Browser: WKNavigationDelegate, WKUIDelegate {
     func tab(for webView: WKWebView) -> Tab? {
         if let glance, glance.tab.built === webView { return glance.tab }
         return tabs.first { $0.built === webView }
+    }
+
+    /// The tab a page belongs to, in the space on screen, another space, or a
+    /// peek: a parked page that finishes loading or loses its process still
+    /// reaches its tab.
+    func anyTab(for webView: WKWebView) -> Tab? {
+        if let found = tab(for: webView) { return found }
+        if let peekTab, peekTab.built === webView { return peekTab }
+        return parkedTabs.first { $0.built === webView }
     }
 }

@@ -239,8 +239,11 @@ final class Tab: ObservableObject, Identifiable {
     @Published private(set) var canGoBack = false
     @Published private(set) var canGoForward = false
     /// Set when the page never arrived — no host, no network, a refused
-    /// connection. Shown in place of the page rather than in a dialog.
-    @Published var failure: String?
+    /// connection, a process that kept dying. Shown in place of the page
+    /// rather than in a dialog.
+    @Published var failure: String? {
+        didSet { if failure == nil { dead = false } }
+    }
     /// How far down the page you are, nought to one. The tab's own pill fills
     /// with it.
     @Published var reading: Double = 0
@@ -258,14 +261,23 @@ final class Tab: ObservableObject, Identifiable {
         }
         guard !reader else {
             reader = false
+            loadGeneration &+= 1
             web.reload()
             done(true)
             return
         }
-        web.evaluateJavaScript(Reader.script) { [weak self] answer, _ in
-            let worked = (answer as? String) == "read"
-            if worked { self?.reader = true }
-            done(worked)
+        let view = web
+        let token = loadGeneration
+        view.evaluateJavaScript(Reader.script) { [weak self, weak view] answer, _ in
+            MainActor.assumeIsolated {
+                guard let self, let view, self.loadGeneration == token, self.built === view else {
+                    done(false)
+                    return
+                }
+                let worked = (answer as? String) == "read"
+                if worked { self.reader = true }
+                done(worked)
+            }
         }
     }
 
@@ -312,10 +324,10 @@ final class Tab: ObservableObject, Identifiable {
     }
 
     func applyRememberedZoom() {
-        guard let host = address?.host() else { return }
+        guard let built, let host = address?.host() else { return }
         let kept = Store.settings.object(forKey: "zoom." + host) as? Double ?? 1
-        guard abs(CGFloat(kept) - web.pageZoom) > 0.004 else { return }
-        web.pageZoom = CGFloat(kept)
+        guard abs(CGFloat(kept) - built.pageZoom) > 0.004 else { return }
+        built.pageZoom = CGFloat(kept)
         zoom = CGFloat(kept)
     }
 
@@ -618,6 +630,14 @@ final class Tab: ObservableObject, Identifiable {
         self.shy = shy
         self.bench = bench
         self.configuration = configuration ?? Web.configuration(shy: shy)
+    }
+
+    /// Always detach KVO observers before `built` is torn down: if a tab is
+    /// let go without `close()` (such as a replaced blank tab), `built` would
+    /// otherwise deallocate while `ears` is still observing `_isPlayingAudio`.
+    deinit {
+        watch.forEach { $0.invalidate() }
+        ears.stop()
     }
 
     private func build() -> PageView {
@@ -937,9 +957,11 @@ final class Tab: ObservableObject, Identifiable {
             }
             return
         }
-        web.evaluateQuietly("!!(window.__officeForms && window.__officeForms.hasPassword())") { [weak self] still, _ in
+        guard let view = built else { return }
+        let token = loadGeneration
+        view.evaluateQuietly("!!(window.__officeForms && window.__officeForms.hasPassword())") { [weak self, weak view] still, _ in
             MainActor.assumeIsolated {
-                guard let self, let sent = self.sent else { return }
+                guard let self, let view, self.loadGeneration == token, self.built === view, let sent = self.sent else { return }
                 // The box is still there: a refused sign-in, or the second
                 // step of one. Kept for a moment longer, in case the page is
                 // still on its way.
@@ -1051,6 +1073,7 @@ final class Tab: ObservableObject, Identifiable {
         picture = nil
         cover = nil
         adoptIcon()
+        loadGeneration &+= 1
         web.open(url)
     }
 
@@ -1121,7 +1144,6 @@ final class Tab: ObservableObject, Identifiable {
         picture = nil
         reading = 0
         lastY = 0
-        noisy = false
         stale = false
         pull = nil
         // Loading about:blank here looked like letting the page go, and
@@ -1213,6 +1235,20 @@ final class Tab: ObservableObject, Identifiable {
     /// than showing the white that is left.
     var stale = false
 
+    /// How often this page's process has died lately (see CrashCount).
+    private var crashes = CrashCount()
+
+    /// Set while the failure up is the one recoverFromCrash gave up with:
+    /// there is no process behind the page, so Try again asks for the
+    /// address back rather than reloading what isn't there (see reload).
+    private var dead = false
+
+    /// A navigation committed cleanly: if it took the tab away from a site
+    /// that was crashing, forget the old crash count.
+    func navigationCommitted(_ url: URL?) {
+        crashes.committed(url)
+    }
+
     /// The process behind this page just died while it was the one on
     /// screen. `reload()`/`reloadFromOrigin()` lean on state the dead
     /// process was keeping — asking for the address back instead is the
@@ -1221,11 +1257,26 @@ final class Tab: ObservableObject, Identifiable {
     /// it. Tried twice: right after a process dies, WebKit doesn't always
     /// accept the very next load, which is what a reload that looks like it
     /// did nothing actually was.
-    func recoverFromCrash() {
-        guard let address else { return }
+    ///
+    /// Not for ever, though. A page that takes its process down as it loads
+    /// — too much memory, a WebKit crash, jetsam — came straight back to die
+    /// again, and the tab reloaded itself until Search was quit. Past
+    /// `CrashCount.limit`, the page says so and waits for Try again.
+    /// Answers whether the page was asked for again.
+    @discardableResult
+    func recoverFromCrash(_ end: PageEnd = .unknown, at now: Date = Date()) -> Bool {
+        guard let address else { return false }
+        guard crashes.another(on: address, at: now) else {
+            failure = end.message
+            dead = true
+            return false
+        }
         failure = nil
         loadAndVerify(address)
+        return true
     }
+
+    private var loadGeneration: UInt64 = 0
 
     /// `web.load`, checked a moment later rather than trusted outright: a
     /// load handed to WebKit right after a process just died, or as the
@@ -1233,7 +1284,15 @@ final class Tab: ObservableObject, Identifiable {
     /// take — no error, no navigation, just a view that goes on sitting on
     /// about:blank with nothing left to say so. Still there, or still
     /// answering for a process that's already gone, is asked once more.
-    private func loadAndVerify(_ url: URL, state: Any? = nil, tries: Int = 0) {
+    private func loadAndVerify(_ url: URL, state: Any? = nil) {
+        loadGeneration &+= 1
+        let token = loadGeneration
+        let view = web
+        continueLoadAndVerify(url, state: state, view: view, token: token, tries: 0)
+    }
+
+    private func continueLoadAndVerify(_ url: URL, state: Any?, view: PageView, token: UInt64, tries: Int) {
+        guard loadGeneration == token, built === view else { return }
         // Wait for the stage to take the view back before loading into it. A
         // page loaded while its view is off any window boots as a hidden tab,
         // and a site that holds everything until it is shown — x.com does,
@@ -1244,10 +1303,10 @@ final class Tab: ObservableObject, Identifiable {
         // SwiftUI actually putting the view on screen. Bounded at about a
         // second, so a wake with no stage waiting for it still loads rather
         // than hanging on one that will never come.
-        let view = web
         if view.window == nil, tries < 50 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in
-                self?.loadAndVerify(url, state: state, tries: tries + 1)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self, weak view] in
+                guard let self, let view else { return }
+                self.continueLoadAndVerify(url, state: state, view: view, token: token, tries: tries + 1)
             }
             return
         }
@@ -1259,19 +1318,23 @@ final class Tab: ObservableObject, Identifiable {
         } else {
             view.open(url)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            guard let self else { return }
-            guard built?.url?.absoluteString != "about:blank" else {
-                web.open(url)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self, weak view] in
+            // A page that has said why it isn't there (recoverFromCrash gave
+            // up, or it never arrived) isn't asked for again behind that — nor
+            // is a tab that slept, closed, or moved on meanwhile.
+            guard let self, let view, self.loadGeneration == token, self.built === view, self.failure == nil else { return }
+            guard view.url?.absoluteString != "about:blank" else {
+                view.open(url)
                 return
             }
-            web.evaluateQuietly("document.readyState", in: .page) { [weak self] _, error in
+            view.evaluateQuietly("document.readyState", in: .page) { [weak self, weak view] _, error in
                 MainActor.assumeIsolated {
-                    guard let self, let error = error as NSError? else { return }
+                    guard let self, let view, self.loadGeneration == token, self.built === view, self.failure == nil,
+                          let error = error as NSError? else { return }
                     guard error.domain == WKErrorDomain,
                           error.code == WKError.webContentProcessTerminated.rawValue
                     else { return }
-                    self.web.open(url)
+                    view.open(url)
                 }
             }
         }
@@ -1292,12 +1355,16 @@ final class Tab: ObservableObject, Identifiable {
         // A view with no document behind an address: whatever emptied it, the
         // address is what to show, and reload alone would have nothing to do.
         if hollow, let address {
+            loadGeneration &+= 1
             web.open(address)
             return
         }
-        web.evaluateQuietly("document.readyState", in: .page) { [weak self] _, error in
+        guard let view = built else { return }
+        let token = loadGeneration
+        view.evaluateQuietly("document.readyState", in: .page) { [weak self, weak view] _, error in
             MainActor.assumeIsolated {
-                guard let self, let error = error as NSError? else { return }
+                guard let self, let view, self.loadGeneration == token, self.built === view, self.failure == nil,
+                      let error = error as NSError? else { return }
                 guard error.domain == WKErrorDomain,
                       error.code == WKError.webContentProcessTerminated.rawValue
                 else { return }
@@ -1365,6 +1432,15 @@ final class Tab: ObservableObject, Identifiable {
         // A pin put down with ⌘W has no view left to reload; waking it is
         // the reload.
         guard !wake() else { return }
+        reader = false
+        // Try again on a page that kept crashing: its process is gone, so
+        // the address, checked as recoverFromCrash checks it.
+        if dead, let address {
+            failure = nil
+            loadAndVerify(address)
+            return
+        }
+        loadGeneration &+= 1
         if hollow, let address {
             web.open(address)
         } else {
@@ -1429,18 +1505,29 @@ final class Tab: ObservableObject, Identifiable {
         let site = Vault.registrable(host)
         let store = view.configuration.websiteDataStore
         let page = view.url
+        let token = loadGeneration
         Task { [weak self] in
             let records = await store.dataRecords(ofTypes: types).filter { $0.displayName == site }
             if !records.isEmpty { await store.removeData(ofTypes: types, for: records) }
-            guard let self, self.built === view, view.url == page else { return }
+            guard let self, self.loadGeneration == token, self.built === view, view.url == page else { return }
+            self.loadGeneration &+= 1
             then(view)
         }
     }
-    func stop() { web.stopLoading() }
+    func stop() {
+        loadGeneration &+= 1
+        built?.stopLoading()
+    }
     /// Straight through, every time. A page that has to be fetched again is
     /// fetched again — nothing is kept behind to make that look otherwise.
-    func back() { web.goBack() }
-    func forward() { web.goForward() }
+    func back() {
+        loadGeneration &+= 1
+        web.goBack()
+    }
+    func forward() {
+        loadGeneration &+= 1
+        web.goForward()
+    }
 
     /// Called when the tab is thrown away. Without it the view keeps running
     /// whatever the page left behind — timers, video, sockets.
@@ -1463,8 +1550,14 @@ final class Tab: ObservableObject, Identifiable {
     /// back-forward cache. The tab keeps its address; `web` builds again the
     /// next time anyone asks for it.
     private func discard() {
+        loadGeneration &+= 1
+        sent = nil
+        lastSeen = nil
+        leftAt = nil
+        Tab.pictured.removeAll { $0.tab == nil || $0.tab === self }
         watch = []
         ears.stop()
+        noisy = false
         if capture.any { capture = Capture() }
         guard let web = built else { return }
         built = nil
@@ -1474,10 +1567,17 @@ final class Tab: ObservableObject, Identifiable {
         Web.release(controller)
         controller.removeAllUserScripts()
         web.onPull = nil
+        web.onSwipeClose = nil
         web.onTouch = nil
         web.searchName = nil
         web.onSearch = nil
         web.stopLoading()
+        // Detaching a view doesn't end playback or capture while something
+        // still holds it — silence media and release devices before letting go.
+        web.setAllMediaPlaybackSuspended(true, completionHandler: nil)
+        web.closeAllMediaPresentations(completionHandler: nil)
+        web.setCameraCaptureState(.none, completionHandler: nil)
+        web.setMicrophoneCaptureState(.none, completionHandler: nil)
         web.navigationDelegate = nil
         web.uiDelegate = nil
         web.removeFromSuperview()
@@ -1497,6 +1597,7 @@ final class AudioWatch: NSObject {
     private var tell: ((Bool) -> Void)?
 
     func watch(_ web: WKWebView, _ tell: @escaping (Bool) -> Void) {
+        stop()
         guard web.responds(to: NSSelectorFromString(AudioWatch.key)) else { return }
         self.web = web
         self.tell = tell
@@ -1518,7 +1619,11 @@ final class AudioWatch: NSObject {
     ) {
         guard path == AudioWatch.key else { return }
         let on = (change?[.newKey] as? Bool) ?? false
-        DispatchQueue.main.async { self.tell?(on) }
+        let observed = object as? WKWebView
+        DispatchQueue.main.async { [weak self, weak observed] in
+            guard let self, let observed, self.web === observed else { return }
+            self.tell?(on)
+        }
     }
 
     deinit { stop() }
@@ -2081,7 +2186,7 @@ final class ScrollRelay: NSObject, WKScriptMessageHandler {
         guard let body = message.body as? [String: Any] else { return }
         if let side = body["side"] as? String {
             let pans = body["pans"] as? Bool ?? false
-            MainActor.assumeIsolated { tab?.web.answer(free: side == "free", pans: pans) }
+            MainActor.assumeIsolated { tab?.built?.answer(free: side == "free", pans: pans) }
             return
         }
         guard let y = body["y"] as? Double,
@@ -2202,5 +2307,90 @@ enum Preconnect {
         let preconnect = NSSelectorFromString("_preconnectToServer:")
         guard web.responds(to: preconnect) else { return }
         web.perform(preconnect, with: url)
+    }
+}
+
+/// A page's process dying again and again: made again twice within the window
+/// at most, then left as it is. Without a limit, a page that takes its process
+/// down as it loads reloads for ever.
+struct CrashCount {
+    static let limit = 2
+    static let defaultWindow: TimeInterval = 30
+
+    let window: TimeInterval
+    private var times: [Date] = []
+    /// The site that was crashing, so moving on to another page starts fresh
+    /// while the same page committing and dying again still counts.
+    private var site: String?
+
+    init(window: TimeInterval = defaultWindow) {
+        self.window = window
+    }
+
+    /// One more death. Answers whether making the page again is still worth it.
+    mutating func another(on url: URL? = nil, at now: Date = Date()) -> Bool {
+        let key = Self.key(for: url)
+        if key != site {
+            times = []
+            site = key
+        }
+        times = times.filter { now.timeIntervalSince($0) < window } + [now]
+        return times.count <= Self.limit
+    }
+
+    /// A navigation committed cleanly: if it took the tab away from the site
+    /// that crashed, or if no crash was tied to a site, start fresh.
+    mutating func committed(_ url: URL? = nil) {
+        guard !times.isEmpty else { return }
+        let key = Self.key(for: url)
+        if key == nil || key != site {
+            reset()
+        }
+    }
+
+    mutating func reset() {
+        times = []
+        site = nil
+    }
+
+    var gaveUp: Bool { times.count > Self.limit }
+
+    private static func key(for url: URL?) -> String? {
+        guard let url else { return nil }
+        if let host = url.host()?.lowercased(), !host.isEmpty { return host }
+        return url.absoluteString.isEmpty ? nil : url.absoluteString
+    }
+}
+
+/// Why WebKit says a page's process went away: its private
+/// `_WKProcessTerminationReason`, given to
+/// `_webView:webContentProcessDidTerminateWithReason:` (see Dialogs.swift).
+/// `unknown` is a WebKit that gives no reason, through the public callback.
+enum PageEnd: Int {
+    case unknown = -1
+    case memory = 0
+    case processor = 1
+    case asked = 2
+    case crash = 3
+
+    init(webKit reason: Int) { self = PageEnd(rawValue: reason) ?? .crash }
+
+    /// For the log: what to look for there the next time a page gives up.
+    var name: String {
+        switch self {
+        case .unknown: return "no reason given"
+        case .memory: return "memory limit"
+        case .processor: return "CPU limit"
+        case .asked: return "on request"
+        case .crash: return "crash"
+        }
+    }
+
+    /// Over the page, once it has stopped being made again.
+    var message: String {
+        switch self {
+        case .memory: return "This page kept running out of memory."
+        default: return "This page kept crashing."
+        }
     }
 }
