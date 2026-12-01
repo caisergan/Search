@@ -749,15 +749,14 @@ final class Browser: NSObject, ObservableObject {
     /// A row in the order the blocks keep. Every change here keeps that
     /// order; this puts right a row written down that doesn't, rather than
     /// let `block` count across one it would misread.
-    static func ordered(_ row: [Tab], groups: [TabGroup] = []) -> [Tab] {
+    static func ordered(_ row: [Tab], groups: [TabGroup] = [], freeFirst: Bool = false) -> [Tab] {
         let known = Set(groups.map(\.id))
         return Place.allCases.flatMap { place -> [Tab] in
             let here = row.filter { $0.place == place }
             guard place == .loose, !known.isEmpty else { return here }
-            // The groups' tabs first, each group's together, and the others
-            // after them, where a new tab goes.
-            return groups.flatMap { group in here.filter { $0.group == group.id } }
-                + here.filter { tab in tab.group.map { !known.contains($0) } ?? true }
+            let grouped = groups.flatMap { group in here.filter { $0.group == group.id } }
+            let free = here.filter { tab in tab.group.map { !known.contains($0) } ?? true }
+            return freeFirst ? free + grouped : grouped + free
         }
     }
 
@@ -779,9 +778,9 @@ final class Browser: NSObject, ObservableObject {
         var row = tabs
         row.remove(at: here)
         // Among the ordinary tabs, a place is one among those in no group:
-        // the groups' come first, and aren't to be got in among.
+        // the groups' stay together on whichever side of them Settings asks for.
         let grouped = place == .loose ? row.filter { $0.place == .loose && $0.group != nil }.count : 0
-        let start = row.filter { $0.place < place }.count + grouped
+        let start = row.filter { $0.place < place }.count + (freeFirst ? 0 : grouped)
         let count = row.filter { $0.place == place }.count - grouped
         row.insert(tab, at: start + min(max(0, slot ?? count), count))
         // Always, even when the tab kept its index: which block a tab is in
@@ -875,11 +874,26 @@ final class Browser: NSObject, ObservableObject {
 
     // MARK: - groups
 
-    /// The tabs in groups come first among the ordinary ones, so this is
-    /// where the others start, and the highest a new tab goes.
-    var freeStart: Int {
-        block(.loose).lowerBound + tabs.filter { $0.place == .loose && $0.group != nil }.count
+    /// Whether ungrouped ordinary tabs sit directly under the pinned ones,
+    /// above any tab groups, rather than after them.
+    var freeFirst: Bool { prefs.newTabSpot == .top }
+
+    /// Where the ungrouped ordinary tabs sit in the row: first under the
+    /// pinned blocks when new tabs open at the top, and after the groups
+    /// otherwise.
+    var freeRange: Range<Int> {
+        let loose = block(.loose)
+        if freeFirst {
+            let count = tabs.filter { $0.place == .loose && $0.group == nil }.count
+            return loose.lowerBound..<(loose.lowerBound + count)
+        }
+        let grouped = tabs.filter { $0.place == .loose && $0.group != nil }.count
+        return (loose.lowerBound + grouped)..<loose.upperBound
     }
+
+    /// The start of the ungrouped ordinary tabs — where a new tab at the top
+    /// lands.
+    var freeStart: Int { freeRange.lowerBound }
 
     /// The site a tab could be grouped by, if it could be grouped at all. A
     /// script's tabs are the script's, and a private tab keeps to itself.
@@ -926,17 +940,17 @@ final class Browser: NSObject, ObservableObject {
             guard let at = groups.firstIndex(where: { $0.id == id }) else { continue }
             groups[at].name = TabGroup.name(of: groups[at].site, from: members.map(\.title))
         }
-        tabs = Browser.ordered(tabs, groups: groups)
+        tabs = Browser.ordered(tabs, groups: groups, freeFirst: freeFirst)
         writeSession(now: true)
     }
 
-    /// Ungroup: the group goes and its tabs stay, first among the ungrouped.
+    /// Ungroup: the group goes and its tabs stay, among the ungrouped.
     func ungroup(_ id: TabGroup.ID) {
         guard groups.contains(where: { $0.id == id }) else { return }
         if editingGroup == id { editingGroup = nil }
         for tab in tabs where tab.group == id { tab.group = nil }
         groups.removeAll { $0.id == id }
-        tabs = Browser.ordered(tabs, groups: groups)
+        tabs = Browser.ordered(tabs, groups: groups, freeFirst: freeFirst)
         writeSession(now: true)
     }
 
@@ -985,7 +999,7 @@ final class Browser: NSObject, ObservableObject {
             tab.group = home
             return tab
         }
-        tabs = Browser.ordered(tabs + back, groups: groups)
+        tabs = Browser.ordered(tabs + back, groups: groups, freeFirst: freeFirst)
         if let looked = closed.looked, back.indices.contains(looked) { select(back[looked]) }
         writeSession(now: true)
     }
@@ -1008,7 +1022,7 @@ final class Browser: NSObject, ObservableObject {
             at = (row.firstIndex { $0.id == last.id } ?? at - 1) + 1
         }
         row.insert(tab, at: at)
-        tabs = Browser.ordered(row, groups: groups)
+        tabs = Browser.ordered(row, groups: groups, freeFirst: freeFirst)
         rememberSession()
     }
 
@@ -1038,6 +1052,20 @@ final class Browser: NSObject, ObservableObject {
         let inUse = Set(tabs.compactMap(\.group))
         guard groups.contains(where: { !inUse.contains($0.id) }) else { return }
         groups.removeAll { !inUse.contains($0.id) }
+    }
+
+    /// The choice in Settings changed: put the ungrouped tabs above or below
+    /// the groups to match, in this space and the parked ones.
+    private func reorderForSpot(_ spot: NewTabSpot) {
+        let first = spot == .top
+        if !groups.isEmpty {
+            tabs = Browser.ordered(tabs, groups: groups, freeFirst: first)
+        }
+        for space in parked.keys {
+            guard let row = parked[space], !row.groups.isEmpty else { continue }
+            parked[space]?.tabs = Browser.ordered(row.tabs, groups: row.groups, freeFirst: first)
+        }
+        writeSession(now: true)
     }
 
     /// The switch in Settings turned off: every space's tabs back among the
@@ -1428,14 +1456,14 @@ final class Browser: NSObject, ObservableObject {
         guard prefs.restoresTabs else {
             // A fresh start: a new tab on screen, after the pinned ones,
             // which load as Settings › Tabs › Load with Search says.
-            tabs = Browser.ordered(tabs, groups: groups)
+            tabs = Browser.ordered(tabs, groups: groups, freeFirst: freeFirst)
             blank()
             wakePinned()
             return
         }
         // Where you were is kept by tab, not by index, through the reorder.
         let looked = tabs[min(max(0, saved.active), tabs.count - 1)].id
-        tabs = Browser.ordered(tabs, groups: groups)
+        tabs = Browser.ordered(tabs, groups: groups, freeFirst: freeFirst)
         let here = tabs.firstIndex { $0.id == looked } ?? 0
         activeID = tabs[here].id
         // The one you were looking at loads now; the pinned ones follow,
@@ -1576,6 +1604,10 @@ final class Browser: NSObject, ObservableObject {
         prefs.$tabGroups
             .dropFirst()
             .sink { [weak self] on in if !on { self?.dissolveGroups() } }
+            .store(in: &bag)
+        prefs.$newTabSpot
+            .dropFirst()
+            .sink { [weak self] spot in self?.reorderForSpot(spot) }
             .store(in: &bag)
         prefs.$autocorrect
             .dropFirst()
@@ -1913,8 +1945,8 @@ final class Browser: NSObject, ObservableObject {
         let tab = Tab()
         prepare(tab)
         leaving()
-        // Never into the pinned blocks: it comes back as an ordinary tab.
-        tabs.insert(tab, at: min(max(ghost.index, freeStart), tabs.count))
+        // Never into the pinned blocks or among groups: it comes back as an ordinary tab.
+        tabs.insert(tab, at: min(max(ghost.index, freeRange.lowerBound), freeRange.upperBound))
         activeID = tab.id
         editing = false
         typed = ""
@@ -1966,8 +1998,10 @@ final class Browser: NSObject, ObservableObject {
         let url = Browser.page(url)
         let tab = tab(going: url, from: source)
         let placed = atEnd || index != nil
-        tabs.insert(tab, at: index.map { min(max(0, $0), tabs.count) } ?? (atEnd ? tabs.count : slot(under: (source ?? active)?.id)))
-        tab.parent = placed ? nil : source?.id
+        let destination = index.map { min(max(0, $0), tabs.count) }
+            ?? (atEnd ? freeRange.upperBound : slot(under: (source ?? active)?.id))
+        tabs.insert(tab, at: destination)
+        tab.parent = placed || freeFirst ? nil : source?.id
         tab.go(to: url)
         if foreground {
             leaving()
@@ -2055,12 +2089,13 @@ final class Browser: NSObject, ObservableObject {
     /// Where a tab opened from `source` goes: straight under it, after any
     /// opened from it before that still sit there, as in Chrome — three links
     /// opened one after another read in the order they were opened. From a
-    /// pinned tab, at the head of the ordinary ones. With nothing to go
-    /// under, at the end.
+    /// pinned tab, at the head of the ordinary ones. When Settings puts new
+    /// tabs at the top, every new tab lands directly below the pinned ones.
     private func slot(under source: Tab.ID?) -> Int {
-        guard let source, let here = tabs.firstIndex(where: { $0.id == source }) else { return tabs.count }
+        if freeFirst { return freeStart }
+        guard let source, let here = tabs.firstIndex(where: { $0.id == source }) else { return freeRange.upperBound }
         var at = max(here + 1, freeStart)
-        while at < tabs.count, tabs[at].parent == source { at += 1 }
+        while at < freeRange.upperBound, tabs[at].parent == source { at += 1 }
         return at
     }
 
@@ -2140,7 +2175,7 @@ final class Browser: NSObject, ObservableObject {
         let tab = Tab(shy: privately, bench: true, configuration: fresh ?? own ?? Browser.extensionConfiguration(for: url))
         prepare(tab)
         if let userAgent { tab.web.customUserAgent = userAgent }
-        tabs.append(tab)
+        tabs.insert(tab, at: freeRange.upperBound)
         tab.go(to: url)
         return tab
     }
@@ -2320,10 +2355,10 @@ final class Browser: NSObject, ObservableObject {
             // A fresh start here too: a new tab after what was pinned.
             let fresh = Tab(configuration: Web.configuration(space: space))
             prepare(fresh)
-            return Parked(tabs: Browser.ordered(row, groups: groups) + [fresh], active: fresh.id, left: left, groups: groups)
+            return Parked(tabs: Browser.ordered(row + [fresh], groups: groups, freeFirst: freeFirst), active: fresh.id, left: left, groups: groups)
         }
         let active = row.indices.contains(saved.active) ? row[saved.active].id : row.first?.id
-        return Parked(tabs: Browser.ordered(row, groups: groups), active: active, groups: groups)
+        return Parked(tabs: Browser.ordered(row, groups: groups, freeFirst: freeFirst), active: active, groups: groups)
     }
 
     /// Another space's row put on screen in place of this one (see
@@ -2336,24 +2371,27 @@ final class Browser: NSObject, ObservableObject {
         activeID = active ?? row.first?.id
     }
 
-    /// Where a new tab goes: beside the tab you are on — but never among the
+    /// Where a new tab goes: beside the tab you are on — or directly below the
+    /// pinned ones when Settings puts new tabs at the top. Never among the
     /// pins, which a new tab isn't one of: from a pin, it comes first after
     /// them. A link from another app, with a pin in front, landed between two
     /// (#219).
     func placeForNew() -> Int {
-        guard let here = tabs.firstIndex(where: { $0.id == activeID }) else { return tabs.count }
+        if freeFirst { return freeStart }
+        guard let here = tabs.firstIndex(where: { $0.id == activeID }) else { return freeRange.upperBound }
         return max(here + 1, groups.isEmpty ? pinnedCount : freeStart)
     }
 
     /// A tab made outside the row — a peek being kept — put in it at `index`.
     func insert(_ tab: Tab, at index: Int) {
-        tabs.insert(tab, at: min(max(groups.isEmpty ? 0 : freeStart, index), tabs.count))
+        let range = groups.isEmpty ? 0...tabs.count : freeRange.lowerBound...freeRange.upperBound
+        tabs.insert(tab, at: min(max(range.lowerBound, index), range.upperBound))
         rememberSession()
     }
 
     private func adopt(_ tab: Tab, at index: Int? = nil) {
         prepare(tab)
-        tabs.insert(tab, at: index.map { min(max(0, $0), tabs.count) } ?? tabs.count)
+        tabs.insert(tab, at: index.map { min(max(0, $0), tabs.count) } ?? freeRange.upperBound)
         if activeID == nil { activeID = tab.id }
     }
 
@@ -3045,7 +3083,7 @@ extension Browser: WKNavigationDelegate, WKUIDelegate {
             // one's window is private as well, as from any private tab.
             let tab = Tab(shy: opener.shy, bench: true, configuration: configuration)
             prepare(tab)
-            tabs.append(tab)
+            tabs.insert(tab, at: freeRange.upperBound)
             tab.opener = opener.id
             tab.parent = opener.id
             Agent.popups.append((opener.id, tab.id))
