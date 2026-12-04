@@ -1292,33 +1292,35 @@ final class Relay: @unchecked Sendable {
         }
     }
 
-    private func closeFlow(_ key: ObjectIdentifier) {
-        guard let flow = flows.removeValue(forKey: key) else { return }
+    private func closeFlow(_ flow: Flow) {
+        let key = ObjectIdentifier(flow)
+        if flows[key] === flow {
+            flows.removeValue(forKey: key)
+        }
         flow.close()
     }
 
     private func acceptFlow(_ inbound: NWConnection) {
         let flow = Flow(inbound: inbound)
-        let key = ObjectIdentifier(flow)
-        flows[key] = flow
-        inbound.stateUpdateHandler = { [weak self] state in
+        flows[ObjectIdentifier(flow)] = flow
+        inbound.stateUpdateHandler = { [weak self, weak flow] state in
             switch state {
             case .failed, .cancelled:
-                self?.closeFlow(key)
+                if let flow { self?.closeFlow(flow) }
             default: break
             }
         }
         inbound.start(queue: queue)
-        receiveCalls(flow, key: key)
+        receiveCalls(flow)
     }
 
-    private func deliverToClient(_ data: Data, flow: Flow, key: ObjectIdentifier) {
+    private func deliverToClient(_ data: Data, flow: Flow) {
         guard !flow.closed else { return }
         let count = UInt64(data.count)
         flow.inbound.send(content: data, completion: .contentProcessed { [weak self, weak flow] error in
             guard let self, let flow, !flow.closed else { return }
             if error != nil {
-                self.closeFlow(key)
+                self.closeFlow(flow)
                 return
             }
             flow.last = Date()
@@ -1354,12 +1356,12 @@ final class Relay: @unchecked Sendable {
         }
     }
 
-    private func receiveCalls(_ flow: Flow, key: ObjectIdentifier) {
+    private func receiveCalls(_ flow: Flow) {
         guard !flow.closed else { return }
         flow.inbound.receiveMessage { [weak self, weak flow] data, _, _, error in
             guard let self, let flow, !flow.closed else { return }
             if error != nil {
-                self.closeFlow(key)
+                self.closeFlow(flow)
                 return
             }
             if let data, !data.isEmpty, let port = self.callsUpstream {
@@ -1370,27 +1372,34 @@ final class Relay: @unchecked Sendable {
                    let msg = StunTurn.parse(data), msg.type == StunTurn.allocateRequest {
                     if msg.hasMessageIntegrity {
                         if let signed = StunTurn.sign(cached, key: authKey, txid: msg.txid) {
-                            self.deliverToClient(signed, flow: flow, key: key)
+                            self.deliverToClient(signed, flow: flow)
                         }
                     } else {
                         let unauthorized = StunTurn.make401Unauthorized(txid: msg.txid, realm: realm, nonce: nonce)
-                        self.deliverToClient(unauthorized, flow: flow, key: key)
+                        self.deliverToClient(unauthorized, flow: flow)
                     }
                 } else {
-                    self.outbound(flow, key: key, port: port).send(content: data, completion: .idempotent)
+                    self.outbound(flow, port: port).send(content: data, completion: .idempotent)
                 }
             }
-            self.receiveCalls(flow, key: key)
+            self.receiveCalls(flow)
         }
     }
 
-    private func outbound(_ flow: Flow, key: ObjectIdentifier, port: UInt16) -> NWConnection {
+    private func outbound(_ flow: Flow, port: UInt16) -> NWConnection {
         if let made = flow.outbound { return made }
         let made = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!, using: .udp)
         flow.outbound = made
         made.stateUpdateHandler = { [weak flow, weak made] state in
             switch state {
-            case .failed, .cancelled:
+            case .failed:
+                guard let made else { return }
+                if let flow, flow.outbound === made {
+                    flow.outbound = nil
+                    flow.turnAuth = .detecting
+                }
+                made.cancel()
+            case .cancelled:
                 if let flow, let made, flow.outbound === made {
                     flow.outbound = nil
                     flow.turnAuth = .detecting
@@ -1399,24 +1408,26 @@ final class Relay: @unchecked Sendable {
             }
         }
         made.start(queue: queue)
-        func back() {
-            made.receiveMessage { [weak self, weak flow, weak made] data, _, _, error in
-                guard let self, let flow, let made, !flow.closed, flow.outbound === made else { return }
-                if error != nil {
-                    flow.outbound = nil
-                    flow.turnAuth = .detecting
-                    made.cancel()
-                    return
-                }
-                if let data, !data.isEmpty {
-                    let reply = self.adaptTurnResponse(data, flow: flow)
-                    self.deliverToClient(reply, flow: flow, key: key)
-                }
-                back()
-            }
-        }
-        back()
+        receiveOutbound(flow, outbound: made)
         return made
+    }
+
+    private func receiveOutbound(_ flow: Flow, outbound made: NWConnection) {
+        guard !flow.closed, flow.outbound === made else { return }
+        made.receiveMessage { [weak self, weak flow, weak made] data, _, _, error in
+            guard let self, let flow, let made, !flow.closed, flow.outbound === made else { return }
+            if error != nil {
+                flow.outbound = nil
+                flow.turnAuth = .detecting
+                made.cancel()
+                return
+            }
+            if let data, !data.isEmpty {
+                let reply = self.adaptTurnResponse(data, flow: flow)
+                self.deliverToClient(reply, flow: flow)
+            }
+            self.receiveOutbound(flow, outbound: made)
+        }
     }
 
     /// Flows quiet for five minutes — a call long over — are let go.
@@ -1427,8 +1438,8 @@ final class Relay: @unchecked Sendable {
             guard let self else { return }
             self.sweeping = false
             let stale = Date().addingTimeInterval(-300)
-            for (key, flow) in self.flows where flow.last < stale {
-                self.closeFlow(key)
+            for flow in Array(self.flows.values) where flow.last < stale {
+                self.closeFlow(flow)
             }
             if self.callsListener != nil { self.sweep() }
         }
@@ -1574,8 +1585,11 @@ enum StunTurn {
 
     static let attrMessageIntegrity: UInt16 = 0x0008
     static let attrErrorCode: UInt16 = 0x0009
+    static let attrXorPeerAddress: UInt16 = 0x0012
     static let attrRealm: UInt16 = 0x0014
     static let attrNonce: UInt16 = 0x0015
+    static let attrXorRelayedAddress: UInt16 = 0x0016
+    static let attrXorMappedAddress: UInt16 = 0x0020
     static let attrFingerprint: UInt16 = 0x8028
     private static let fingerprintXor: UInt32 = 0x5354_554E
 
@@ -1662,6 +1676,10 @@ enum StunTurn {
                   readUInt32(raw, at: 4) == magicCookie else { return nil }
             let length = Int(readUInt16(raw, at: 2))
             guard length % 4 == 0, 20 + length <= raw.count else { return nil }
+            let newTxid: [UInt8]? = overrideTxid.flatMap { txid in
+                let bytes = Array(txid)
+                return bytes.elementsEqual(raw[8..<20]) ? nil : bytes
+            }
             let end = 20 + length
             var body = Data()
             var offset = 20
@@ -1673,7 +1691,17 @@ enum StunTurn {
                 let next = offset + 4 + padded
                 guard next <= end else { return nil }
                 if attrType != attrMessageIntegrity && attrType != attrFingerprint {
-                    body.append(contentsOf: raw[offset..<next])
+                    if let newTxid,
+                       attrType == attrXorMappedAddress || attrType == attrXorRelayedAddress || attrType == attrXorPeerAddress,
+                       attrLen == 20,
+                       raw[offset + 5] == 0x02 {
+                        body.append(contentsOf: raw[offset..<(offset + 12)])
+                        for i in 0..<12 {
+                            body.append(raw[offset + 12 + i] ^ raw[8 + i] ^ newTxid[i])
+                        }
+                    } else {
+                        body.append(contentsOf: raw[offset..<next])
+                    }
                 }
                 offset = next
             }
