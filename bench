@@ -154,20 +154,40 @@ def folder(world):
     return os.path.expanduser(f"~/Library/Application Support/{name}")
 
 def ask(path, request):
+    override = os.environ.get("SEARCH_SOCKET", "").strip()
+    if override:
+        path = os.path.expanduser(override)
+    try:
+        timeout = float(os.environ.get("SEARCH_BENCH_TIMEOUT", "30.0"))
+        if timeout <= 0:
+            timeout = 30.0
+    except ValueError:
+        timeout = 30.0
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
         try:
             s.connect(path)
         except (FileNotFoundError, ConnectionRefusedError):
             sys.exit("Search isn't listening — is it open, with Settings › General › "
                      "“Let Claude use Search” on?")
-        s.sendall((json.dumps(request) + "\n").encode())
-        chunks = []
-        while True:
-            chunk = s.recv(1 << 16)
-            if not chunk:
-                break
-            chunks.append(chunk)
-    line = b"".join(chunks).split(b"\n", 1)[0]
+        except (socket.timeout, TimeoutError):
+            sys.exit(f"Timed out connecting to Search socket ({path})")
+        try:
+            s.sendall((json.dumps(request) + "\n").encode())
+            buf = bytearray()
+            nl = -1
+            while True:
+                chunk = s.recv(1 << 16)
+                if not chunk:
+                    break
+                start = len(buf)
+                buf.extend(chunk)
+                nl = buf.find(b"\n", start)
+                if nl != -1:
+                    break
+        except (socket.timeout, TimeoutError):
+            sys.exit(f"Search didn't answer within {timeout:g}s")
+    line = bytes(buf[:nl] if nl != -1 else buf)
     return json.loads(line or b"{}")
 
 def main(argv):

@@ -25,6 +25,8 @@ Every command goes to one world. Pass the same flag on every call.
 | `--world NAME` | World `NAME` (lowercase letters, digits, hyphens) | `~/Library/Application Support/Search (NAME)/` |
 | none | The installed browser they actually use | `~/Library/Application Support/Search/` |
 
+Set `SEARCH_SOCKET=/path/to/bench.sock` to target a custom socket path directly, and `SEARCH_BENCH_TIMEOUT=SECONDS` to adjust the client socket timeout (default `30`s).
+
 Use a test world for any work that changes chrome, installs or removes extensions, resizes, sends real key events, or selects a tab. A `swift build` binary under `.build/` is always world `test`, even with no `SEARCH_PROBE`. `./fresh.sh` launches `build/Search.app` with `SEARCH_PROBE` set, which is also a test world.
 
 `select`, `key`, `resize`, and `ext-answer` fail on the installed browser. `--yes` skips an extension's install dialog only on a test run.
@@ -60,7 +62,7 @@ If `./bench tabs` (no flag) is not listening, ask them to turn on **Settings ›
 - `go`, `click`, `type`, `submit`, `eval`, `text`, `shot`, and `sleep` act on whichever tab id you pass. Pass a `⚗` id unless they named one of their tabs.
 - Bench tabs are not selected, not stored in the session, and not written to history. A bench page you have not selected is laid out off-screen at 1280×800. That is the page `shot` captures.
 - Close the ids you opened when you finish, including when a later command fails. Turning the socket off closes leftover bench tabs.
-- Send one `./bench` call at a time to a world. A command that never answers is cut off at about 25 seconds. `wait` uses the seconds you pass (default 20) plus a few.
+- Send one `./bench` call at a time to a world. A command that never answers is cut off at about 25 seconds on the server (client timeout defaults to 30 seconds, overridable via `SEARCH_BENCH_TIMEOUT`). `wait` uses the seconds you pass (default 20) plus a few.
 
 ## A page
 
