@@ -1822,6 +1822,7 @@ final class Browser: NSObject, ObservableObject {
             } else {
                 let fresh = Tab()
                 remember(tab, at: 0)
+                Bench.shared.forget(tab)
                 tab.close()
                 adopt(fresh)
                 tabs = [fresh]
@@ -1832,6 +1833,7 @@ final class Browser: NSObject, ObservableObject {
         }
 
         remember(tab, at: index)
+        Bench.shared.forget(tab)
         tab.close()
         tabs.remove(at: index)
         if activeID == tab.id {

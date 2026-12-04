@@ -22,9 +22,11 @@ final class Links: NSObject, NSApplicationDelegate {
     /// owed the last second or so of browsing anywhere to finish writing it
     /// down on their own.
     private static var flush: (() -> Void)?
+    private var sigtermSource: DispatchSourceSignal?
 
     func applicationWillTerminate(_ notification: Notification) {
         Links.flush?()
+        MainActor.assumeIsolated { Bench.shared.stop() }
     }
 
     /// Downloads still coming in are asked about first, and kept to go on
@@ -83,6 +85,14 @@ final class Links: NSObject, NSApplicationDelegate {
     /// with the app until the app is shown.
     func applicationDidFinishLaunching(_ notification: Notification) {
         Launch.mark("launched")
+        signal(SIGTERM, SIG_IGN)
+        let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        term.setEventHandler {
+            MainActor.assumeIsolated { Bench.shared.stop() }
+            _exit(0)
+        }
+        term.resume()
+        sigtermSource = term
         let plain = notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool ?? true
         guard !plain else { return }
         DispatchQueue.main.async {
