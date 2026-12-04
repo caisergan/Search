@@ -277,9 +277,9 @@ struct SettingsPanel: View {
                 Switch(on: $prefs.floatsAway)
             }
             Rule()
-            // One setting for how far Claude reaches, off to your own tabs
+            // One setting for how far AI agents reach, off to your own tabs
             // (see ClaudeAccess); on, it starts at the least.
-            Line("Let Claude use Search", prefs.claude.detail) {
+            Line("Let AI agents use Search", prefs.claude.detail) {
                 Switch(on: Binding(get: { prefs.claude != .off }, set: { prefs.claude = $0 ? .own : .off }))
             }
             if prefs.claude != .off {
@@ -289,9 +289,9 @@ struct SettingsPanel: View {
                 if prefs.claude == .own {
                     HStack {
                         Spacer()
-                        Pill("Forget Claude's sign-ins") {
+                        Pill("Forget agent sign-ins") {
                             Bench.shared.forgetClaudeSignIns(browser: browser)
-                            browser.announce("Claude's sign-ins are gone")
+                            browser.announce("Agent sign-ins are gone")
                         }
                     }
                     .padding(.horizontal, 14)
@@ -299,6 +299,8 @@ struct SettingsPanel: View {
                 }
                 Rule()
                 ClaudeSetup(browser: browser)
+                Rule()
+                GeminiSetup(browser: browser)
             }
         }
     }
@@ -1160,7 +1162,7 @@ struct ClaudeSetup: View {
             }
             .padding(.bottom, 8)
 
-            step("Claude Code", link.claude) {
+            SetupStep("Claude Code", link.claude) {
                 if !link.claude.done, link.claude != .checking {
                     Pill("Copy install command") {
                         ClaudeLink.copy(ClaudeLink.installClaude)
@@ -1168,12 +1170,12 @@ struct ClaudeSetup: View {
                     }
                 }
             }
-            step("Python 3", link.python) {
+            SetupStep("Python 3", link.python) {
                 if !link.python.done, link.python != .checking {
                     Pill("Install…") { link.installPython() }
                 }
             }
-            step("Search in Claude Code", link.added) {
+            SetupStep("Search in Claude Code", link.added) {
                 if !link.added.done, link.added != .checking {
                     if link.claude.done, link.python.done, !link.foreign {
                         Pill(link.registered ? "Update" : "Add to Claude Code", filled: true) {
@@ -1187,8 +1189,8 @@ struct ClaudeSetup: View {
                     }
                 }
             }
-            step("Connection", link.connection == .unknown && link.added.done
-                 ? .missing("Not checked yet") : link.connection) {
+            SetupStep("Connection", link.connection == .unknown && link.added.done
+                      ? .missing("Not checked yet") : link.connection) {
                 if link.added.done, link.connection != .checking {
                     Pill("Check connection", filled: !link.connection.done) { link.check() }
                         .disabled(link.busy)
@@ -1222,15 +1224,94 @@ struct ClaudeSetup: View {
         let ago = Date().timeIntervalSince(when) < 10 ? "just now" : when.formatted(.relative(presentation: .named))
         return "Claude last used Search \(ago)"
     }
+}
 
-    private func step<Actions: View>(_ title: String, _ state: ClaudeLink.Step, @ViewBuilder actions: () -> Actions) -> some View {
+struct GeminiSetup: View {
+    @ObservedObject var browser: Browser
+    @ObservedObject private var link = GeminiLink.shared
+    @ObservedObject private var bench = Bench.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 16) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Connect Gemini & Antigravity").font(.system(size: 13)).foregroundStyle(Palette.ink)
+                    Text("Gemini and Antigravity reach Search through the same MCP connector. Pick a slim or full tool profile and add it to your config")
+                        .font(.system(size: 11.5)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Pill("Check again") { link.refresh() }.disabled(link.busy || link.looking)
+            }
+            .padding(.bottom, 8)
+
+            SetupStep("Antigravity & Gemini CLI", link.hosts)
+            SetupStep("Python 3", link.python) {
+                if !link.python.done, link.python != .checking { Pill("Install…") { link.installPython() } }
+            }
+            SetupStep("Search MCP connector", link.added) {
+                Segmented(options: GeminiLink.Profile.allCases.map { ($0, $0.title) }, selection: $link.profile)
+            }
+            if link.added != .checking {
+                HStack(spacing: 6) {
+                    if link.python.done, ClaudeLink.script != nil {
+                        if !link.antigravity.foreign, !link.antigravity.current {
+                            Pill(link.antigravityAdded ? "Update Antigravity" : "Add to Antigravity", filled: true) {
+                                link.addToAntigravity { browser.announce($0) }
+                            }.disabled(link.busy)
+                        }
+                        if !link.geminiCLI.foreign, !link.geminiCLI.current {
+                            Pill(link.geminiCLIAdded ? "Update Gemini CLI" : "Add to Gemini CLI",
+                                 filled: link.antigravity.current || link.antigravity.foreign) {
+                                link.addToGeminiCLI { browser.announce($0) }
+                            }.disabled(link.busy)
+                        }
+                    }
+                    Pill("Copy JSON") {
+                        ClaudeLink.copy(link.mcpJSON)
+                        browser.announce("Copied MCP JSON (\(link.profile.rawValue) profile)")
+                    }
+                }
+                .padding(.leading, 26).padding(.bottom, 6)
+            }
+            SetupStep("Connection", link.connection == .unknown && link.python.done && ClaudeLink.script != nil
+                      ? .missing("Not checked yet") : link.connection) {
+                if link.python.done, ClaudeLink.script != nil, link.connection != .checking {
+                    Pill("Check connection", filled: !link.connection.done && link.registered) { link.check() }.disabled(link.busy)
+                }
+            }
+            TimelineView(.periodic(from: .now, by: 5)) { _ in
+                Text(heard).font(.system(size: 11.5)).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.top, 6).padding(.leading, 26)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 11)
+        .onAppear { link.refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in link.refresh() }
+    }
+
+    private var heard: String {
+        guard let when = bench.heardFromGemini else {
+            return "Gemini hasn't used Search since it opened. Reload MCP servers in Antigravity or Gemini CLI and ask: “\(ClaudeLink.firstAsk)”"
+        }
+        let ago = Date().timeIntervalSince(when) < 10 ? "just now" : when.formatted(.relative(presentation: .named))
+        return "Gemini last used Search \(ago)"
+    }
+}
+
+struct SetupStep<Actions: View>: View {
+    let title: String
+    let state: ClaudeLink.Step
+    @ViewBuilder let actions: () -> Actions
+
+    init(_ title: String, _ state: ClaudeLink.Step, @ViewBuilder actions: @escaping () -> Actions) {
+        self.title = title; self.state = state; self.actions = actions
+    }
+
+    var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            mark(state)
-                .frame(width: 16, height: 16)
+            mark.frame(width: 16, height: 16)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(Palette.ink)
+                Text(title).font(.system(size: 12.5)).foregroundStyle(Palette.ink)
                 if !state.said.isEmpty {
                     Text(state.said)
                         .font(.system(size: 11.5))
@@ -1246,26 +1327,18 @@ struct ClaudeSetup: View {
     }
 
     @ViewBuilder
-    private func mark(_ state: ClaudeLink.Step) -> some View {
+    private var mark: some View {
         switch state {
-        case .done:
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 13))
-                .foregroundStyle(Palette.safe)
-        case .warning:
-            Image(systemName: "exclamationmark.circle.fill")
-                .font(.system(size: 13))
-                .foregroundStyle(Palette.unsafe)
-        case .checking:
-            ProgressView()
-                .controlSize(.small)
-                .scaleEffect(0.6)
-        case .missing, .unknown:
-            Image(systemName: "circle.dashed")
-                .font(.system(size: 13))
-                .foregroundStyle(Palette.muted)
+        case .done: Image(systemName: "checkmark.circle.fill").font(.system(size: 13)).foregroundStyle(Palette.safe)
+        case .warning: Image(systemName: "exclamationmark.circle.fill").font(.system(size: 13)).foregroundStyle(Palette.unsafe)
+        case .checking: ProgressView().controlSize(.small).scaleEffect(0.6)
+        case .missing, .unknown: Image(systemName: "circle.dashed").font(.system(size: 13)).foregroundStyle(Palette.muted)
         }
     }
+}
+
+extension SetupStep where Actions == EmptyView {
+    init(_ title: String, _ state: ClaudeLink.Step) { self.init(title, state) { EmptyView() } }
 }
 
 struct Pill: View {

@@ -55,17 +55,17 @@ enum ClaudeAccess: Int, CaseIterable, Identifiable, Comparable {
         }
     }
 
-    /// What it lets Claude do, under the setting.
+    /// What it lets AI agents do, under the setting.
     var detail: String {
         switch self {
         case .off:
-            return "Claude Code, through mcp/search_mcp.py, can open tabs here and read, click and type in them. Also opens the socket ./bench uses"
+            return "Claude, Gemini, and Antigravity, through mcp/search_mcp.py, can open tabs here and read, click and type in them. Also opens the socket ./bench uses"
         case .own:
-            return "Lowest risk. Claude works only in tabs it opens, with a flask on them — signed in to nothing of yours, with no extensions, and it can't see your tabs"
+            return "Lowest risk. Agents work only in tabs they open, with a flask on them — signed in to nothing of yours, with no extensions, and they can't see your tabs"
         case .signedIn:
-            return "Claude's own tabs share your sign-ins: what you are signed in to, it is too. It still can't see or use your tabs"
+            return "Agents' own tabs share your sign-ins: what you are signed in to, they are too. They still can't see or use your tabs"
         case .yours:
-            return "Highest risk. Claude can also read, click and type in the tab in front and your other tabs, bring a tab forward, and copy and paste through your clipboard — never in a private tab or an extension's page"
+            return "Highest risk. Agents can also read, click and type in the tab in front and your other tabs, bring a tab forward, and copy and paste through your clipboard — never in a private tab or an extension's page"
         }
     }
 }
