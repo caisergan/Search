@@ -243,8 +243,37 @@ final class Bench: ObservableObject {
     /// the next steps of a batch, stops there rather than clicking and typing
     /// for a script that was told it failed and may well try again.
     final class Ticket {
-        private(set) var cancelled = false
-        func cancel() { cancelled = true }
+        private let lock = NSLock()
+        private var _cancelled = false
+        private var cancelHandlers: [@MainActor () -> Void] = []
+
+        var cancelled: Bool {
+            lock.withLock { _cancelled }
+        }
+
+        func onCancel(_ handler: @escaping @MainActor () -> Void) {
+            let fireNow = lock.withLock { () -> Bool in
+                if _cancelled { return true }
+                cancelHandlers.append(handler)
+                return false
+            }
+            guard fireNow else { return }
+            if Thread.isMainThread { MainActor.assumeIsolated { handler() } }
+            else { Task { @MainActor in handler() } }
+        }
+
+        func cancel() {
+            let handlers = lock.withLock { () -> [@MainActor () -> Void] in
+                guard !_cancelled else { return [] }
+                _cancelled = true
+                let list = cancelHandlers
+                cancelHandlers.removeAll()
+                return list
+            }
+            guard !handlers.isEmpty else { return }
+            if Thread.isMainThread { MainActor.assumeIsolated { handlers.forEach { $0() } } }
+            else { Task { @MainActor in handlers.forEach { $0() } } }
+        }
     }
 
     /// Reads until a newline, hands the line up, writes the answer, closes.

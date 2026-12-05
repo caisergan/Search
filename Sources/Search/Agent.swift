@@ -47,7 +47,7 @@ extension Bench {
     /// How long a verb may take before the bench answers for it.
     static func agentPatience(_ verb: String, _ request: [String: Any]) -> Double? {
         switch verb {
-        case "a.wait", "a.navigate", "a.open": return (Agent.double(request["seconds"]) ?? 20) + 5
+        case "a.wait", "a.navigate", "a.open": return max(0, Agent.double(request["seconds"]) ?? 20) + 5
         case "a.sleep":
             let s = Agent.int(request["ms"]).map { Double($0) / 1000 } ?? Agent.double(request["seconds"]) ?? 1
             return min(30, max(0, s)) + 5
@@ -93,7 +93,7 @@ extension Bench {
     /// Ensures a sleeping tab finishes loading before inspecting or acting on it.
     private func prepareReady(_ tab: Tab, ticket: Ticket, _ then: @escaping @MainActor () -> Void) {
         let woke = ready(tab)
-        guard woke, tab.loading else { then(); return }
+        guard woke, tab.loading || tab.hollow else { then(); return }
         wait(for: tab, until: Date().addingTimeInterval(10)) { _ in
             guard !ticket.cancelled else { return }
             then()
@@ -520,11 +520,14 @@ extension Bench {
             let observeMode = (request["observe"] as? String)?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
             var defaultId = (request["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             var openedInBatch: [String] = [], results: [[String: Any]] = []
+            var didCloseOpened = false
             func closeOpened() {
-                guard autoClose else { return }
+                guard autoClose, !didCloseOpened else { return }
+                didCloseOpened = true
                 for id in openedInBatch { if let tab = agentTab(["id": id], in: browser), tab.bench { browser.close(tab); forget(tab) } }
                 openedInBatch.removeAll()
             }
+            if autoClose { ticket.onCancel { closeOpened() } }
             func finish(stopped: Int?) {
                 var replyOut: [String: Any] = ["results": results]
                 if let stopped { replyOut["stopped"] = stopped }
@@ -553,13 +556,13 @@ extension Bench {
                 let name = rawVerb.hasPrefix("a.") ? rawVerb : (rawVerb.isEmpty ? "" : "a.\(rawVerb)")
                 let optional = step["optional"] as? Bool == true
                 guard name.hasPrefix("a."), name != "a.batch" else {
-                    if optional { results.append(["do": rawVerb, "optional": true, "skippedError": "not a step: \(rawVerb)"]); next(index + 1) }
+                    if optional { results.append(["do": rawVerb, "optional": true, "skipped": true, "skippedError": "not a step: \(rawVerb)"]); next(index + 1) }
                     else { results.append(["error": "not a step: \(rawVerb)"]); if stopOnError { finish(stopped: index) } else { next(index + 1) } }
                     return
                 }
                 agent(name, step, browser: browser, ticket: ticket) { out in
                     if let err = out["error"] {
-                        if optional { results.append(["do": name, "optional": true, "skippedError": err]); next(index + 1); return }
+                        if optional { results.append(["do": name, "optional": true, "skipped": true, "skippedError": err]); next(index + 1); return }
                         results.append(out)
                         if stopOnError { finish(stopped: index) } else { next(index + 1) }
                         return

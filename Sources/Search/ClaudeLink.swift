@@ -331,6 +331,7 @@ final class ClaudeLink: ObservableObject {
         let args = server.command.hasPrefix("/") ? server.args : [server.command] + server.args
         var extra = server.env
         extra["SEARCH_MCP_FROM"] = "settings"
+        extra["SEARCH_MCP_SHUTDOWN_GRACE"] = "25"
         guard let out = await run(command, args, input: input, extra: extra, useClaudeConfig: actor == "Claude", timeout: 30) else {
             return .failure(Failure(said: "\(server.command) couldn't be started"))
         }
@@ -496,14 +497,20 @@ final class GeminiLink: ObservableObject {
         let fm = FileManager.default
         let agyFiles = Self.antigravityFiles.filter { fm.fileExists(atPath: $0.path) }
         let cliFiles = fm.fileExists(atPath: Self.geminiCLIConfigFile.path) ? [Self.geminiCLIConfigFile] : []
-        func profileOf(_ args: [String]) -> Profile {
-            args.firstIndex(of: "--profile").flatMap { $0 + 1 < args.count ? Profile(rawValue: args[$0 + 1]) : nil } ?? .full
+        func profileOf(_ srv: ClaudeLink.Server) -> Profile {
+            if let idx = srv.args.firstIndex(of: "--profile"), idx + 1 < srv.args.count,
+               let p = Profile(rawValue: srv.args[idx + 1].lowercased()) { return p }
+            if let arg = srv.args.first(where: { $0.hasPrefix("--profile=") }),
+               let p = Profile(rawValue: String(arg.dropFirst("--profile=".count)).lowercased()) { return p }
+            if let envProfile = srv.env["SEARCH_MCP_PROFILE"]?.lowercased(),
+               let p = Profile(rawValue: envProfile) { return p }
+            return .full
         }
         if !syncedProfile {
             syncedProfile = true
             if Store.settings.string(forKey: Self.profileKey) == nil,
                let first = (agyFiles + cliFiles).compactMap(ClaudeLink.readServer).first(where: { $0.args.contains { $0.hasSuffix("search_mcp.py") } }) {
-                syncing = true; profile = profileOf(first.args); syncing = false
+                syncing = true; profile = profileOf(first); syncing = false
             }
         }
         var foreignFiles: [URL] = [], currentLabels: [String] = [], staleNotes: [String] = []
@@ -515,7 +522,7 @@ final class GeminiLink: ObservableObject {
                 guard srv.args.contains(where: { $0.hasSuffix("search_mcp.py") }) else {
                     target.foreign = true; target.added = true; foreignFiles.append(file); continue
                 }
-                let regProfile = profileOf(srv.args)
+                let regProfile = profileOf(srv)
                 target.added = true
                 if server == nil { server = srv; serverProfile = regProfile }
                 let issue = ClaudeLink.serverIssue(srv)
@@ -543,8 +550,8 @@ final class GeminiLink: ObservableObject {
         }
     }
 
-    func addToAntigravity(_ done: @escaping (String) -> Void) { readRegistration(); add(to: Self.antigravityFiles, label: "Antigravity", foreign: antigravity.foreign, done) }
-    func addToGeminiCLI(_ done: @escaping (String) -> Void) { readRegistration(); add(to: [Self.geminiCLIConfigFile], label: "Gemini CLI", foreign: geminiCLI.foreign, done) }
+    func addToAntigravity(_ done: @escaping (String) -> Void) { guard !busy else { return }; readRegistration(); add(to: Self.antigravityFiles, label: "Antigravity", foreign: antigravity.foreign, done) }
+    func addToGeminiCLI(_ done: @escaping (String) -> Void) { guard !busy else { return }; readRegistration(); add(to: [Self.geminiCLIConfigFile], label: "Gemini CLI", foreign: geminiCLI.foreign, done) }
 
     private func add(to files: [URL], label: String, foreign: Bool, _ done: @escaping (String) -> Void) {
         guard !busy, !foreign, let python = pythonPath, let script = ClaudeLink.script else { return }
@@ -552,7 +559,11 @@ final class GeminiLink: ObservableObject {
         busy = true; added = .checking
         Task {
             let error = await Task.detached(priority: .userInitiated) { () -> String? in
-                do { for file in files { try Self.upsertMCPServer(at: file, name: name, command: python, args: args, env: env) }; return nil }
+                do {
+                    if files.count > 1 { for file in files.dropFirst() { _ = try Self.parseMCPConfig(at: file, name: name) } }
+                    for file in files { try Self.upsertMCPServer(at: file, name: name, command: python, args: args, env: env) }
+                    return nil
+                }
                 catch let fail as ClaudeLink.Failure { return fail.said }
                 catch { return error.localizedDescription }
             }.value
@@ -582,9 +593,8 @@ final class GeminiLink: ObservableObject {
 
     func installPython() { ClaudeLink.shared.installPython() }
 
-    nonisolated static func upsertMCPServer(at url: URL, name: String, command: String, args: [String], env: [String: String]) throws {
+    nonisolated private static func parseMCPConfig(at url: URL, name: String) throws -> [String: Any] {
         let fm = FileManager.default
-        let perms = (try? fm.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue
         var root: [String: Any] = [:]
         if fm.fileExists(atPath: url.path) {
             let data = try Data(contentsOf: url)
@@ -595,13 +605,24 @@ final class GeminiLink: ObservableObject {
                 root = dict
             }
         }
-        var servers = (root["mcpServers"] as? [String: Any]) ?? [:]
         if root["mcpServers"] != nil, root["mcpServers"] as? [String: Any] == nil {
             throw ClaudeLink.Failure(said: "mcpServers in \(url.lastPathComponent) isn't a JSON object — left untouched")
         }
+        let servers = (root["mcpServers"] as? [String: Any]) ?? [:]
         if let cur = servers[name], !(((cur as? [String: Any])?["args"] as? [String] ?? []).contains { $0.hasSuffix("search_mcp.py") }) {
             throw ClaudeLink.Failure(said: "\(url.lastPathComponent) already has a server named “\(name)” that isn't Search's")
         }
+        return root
+    }
+
+    nonisolated static func upsertMCPServer(at url: URL, name: String, command: String, args: [String], env: [String: String]) throws {
+        let fm = FileManager.default
+        let attrs = try? fm.attributesOfItem(atPath: url.path)
+        let perms = (attrs?[.type] as? FileAttributeType == .typeRegular)
+            ? (attrs?[.posixPermissions] as? NSNumber)?.intValue
+            : nil
+        var root = try parseMCPConfig(at: url, name: name)
+        var servers = (root["mcpServers"] as? [String: Any]) ?? [:]
         servers[name] = ["command": command, "args": args, "env": env]
         root["mcpServers"] = servers
         try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)

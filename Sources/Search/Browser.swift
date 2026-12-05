@@ -1796,6 +1796,7 @@ final class Browser: NSObject, ObservableObject {
         // the row.
         if tab.place != .loose, !tab.isBlank {
             pinnedWaking.remove(tab.id)
+            Bench.shared.forget(tab)
             tab.rest()
             // Put down from its cross or the middle button while another
             // tab is on screen, it leaves that one where it is.
