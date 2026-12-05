@@ -28,6 +28,7 @@ class _StubBenchServer:
         self.pages: Dict[str, str] = {}
         self.fail_read_urls: set = set()
         self.hang_verbs: Dict[str, float] = {}
+        self.hang_count, self.hang_target = 0, 1
         self.tab_seq, self.js_result, self.hold_after_reply = 0, {"answer": 42}, False
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
@@ -58,7 +59,10 @@ class _StubBenchServer:
             with self.lock: self.requests.append(req)
             verb = req.get("do", "")
             if self.hang_verbs.get(verb, 0.0) > 0:
-                self.hang_entered.set()
+                with self.lock:
+                    self.hang_count += 1
+                    if self.hang_count >= self.hang_target:
+                        self.hang_entered.set()
                 self.stop_ev.wait(self.hang_verbs[verb])
                 if self.stop_ev.is_set(): return
             conn.sendall((json.dumps(self._dispatch(verb, req)) + "\n").encode("utf-8"))
@@ -101,33 +105,56 @@ class _StubBenchServer:
             if verb == "a.console": return {"ok": True, "messages": [{"level": "error", "text": "TypeError: boom"}, {"level": "log", "text": "info"}]}
             if verb == "a.network": return {"ok": True, "requests": [{"status": 500, "method": "GET", "type": "fetch", "ms": 42, "url": "https://api.test/fail"}, {"status": 200, "method": "GET", "type": "doc", "ms": 10, "url": "https://api.test/ok"}]}
             if verb == "a.js": return {"ok": True, "value": self.js_result}
+            if verb == "a.gif": return {"ok": True, "frames": len(req.get("frames") or []), "bytes": 2048, "path": "/tmp/test.gif"}
+            if verb == "a.upload": return {"ok": True, "files": len(req.get("files") or []), "into": "field"}
             if verb == "a.batch": return self._batch(req)
             return {"ok": True, "dialogs": [], "id": req.get("id"), "url": req.get("url", "https://ex.test"), "title": "Nav"}
 
     def _batch(self, req: Dict[str, Any]) -> Dict[str, Any]:
-        cur, res, stopped = req.get("id"), [], None
+        cur, opened_in_batch, res, stopped = req.get("id"), [], [], None
         for idx, st in enumerate(req.get("steps") or []):
             sv = st.get("do", "")
             if sv == "a.open":
                 self.tab_seq += 1
                 cur = f"t{self.tab_seq}"
                 self.tabs[cur] = {"id": cur, "url": st["url"], "title": "BatchTab", "bench": True}
+                opened_in_batch.append(cur)
                 res.append({"ok": True, "id": cur, "url": st["url"], "title": "BatchTab"})
+            elif sv == "a.close":
+                cid = st.get("id") or cur
+                if cid:
+                    self.tabs.pop(cid, None)
+                    opened_in_batch = [t for t in opened_in_batch if t != cid]
+                    if cur == cid: cur = None
+                res.append({"ok": True, "closed": cid})
+            elif sv == "a.read":
+                url = self.tabs.get(cur, {}).get("url", "https://obs.test") if cur else "https://obs.test"
+                page = self.pages.get(f"{cur}|step") or self.pages.get(url) or f"[r1] link Before ({cur})"
+                res.append({"ok": True, "page": page, "title": "Page", "url": url, "tab": cur or "front"})
+            elif sv == "a.console":
+                res.append({"ok": True, "messages": [{"level": "error", "text": "TypeError: boom"}, {"level": "log", "text": "info"}]})
+            elif sv == "a.network":
+                res.append({"ok": True, "requests": [{"status": 500, "method": "GET", "type": "fetch", "ms": 42, "url": "https://api.test/fail"}, {"status": 200, "method": "GET", "type": "doc", "ms": 10, "url": "https://api.test/ok"}]})
+            elif sv == "a.upload":
+                res.append({"ok": True, "files": len(st.get("files") or []), "into": "field"})
             elif sv == "a.shot": res.append({"ok": True, "jpeg": SHOT_JPG_B64, "density": 0.5, "tab": cur})
             elif sv == "a.capture": res.append({"ok": True, "image": CAP_IMG_B64, "mediaType": "image/jpeg", "scale": 0.5, "page": "[r1] cap"})
             elif st.get("match") == "FAIL_ME":
-                if st.get("optional"): res.append({"ok": True, "skipped": True})
+                if st.get("optional"): res.append({"do": sv, "optional": True, "skippedError": "missing"})
                 else:
                     res.append({"ok": False, "error": "element not found"})
                     if not req.get("keepGoing"):
-                        stopped = {"step": idx, "error": "element not found"}
+                        stopped = idx
                         break
             else: res.append({"ok": True, "tab": cur})
-        out: Dict[str, Any] = {"ok": stopped is None, "steps": res, "tab": cur, **({"stopped": stopped} if stopped is not None else {})}
+        out: Dict[str, Any] = {"results": res, **({"tab": cur} if cur else {}), **({"stopped": stopped} if stopped is not None else {})}
         if req.get("observe") and stopped is None:
             obs = req["observe"]
-            out["observation"] = {"image": CAP_IMG_B64, "mediaType": "image/jpeg", "scale": 0.5, "page": "[r9] cap obs"} if obs == "capture" else {"page": f"[r9] observed ({obs}) on {cur}", "url": "https://obs.test"}
-        if req.get("autoClose") and cur: self.tabs.pop(cur, None)
+            url = self.tabs.get(cur, {}).get("url", "https://obs.test") if cur else "https://obs.test"
+            obs_page = self.pages.get(f"{cur}|obs") or f"[r9] observed ({obs}) on {cur}"
+            out["observation"] = {"image": CAP_IMG_B64, "mediaType": "image/jpeg", "scale": 0.5, "page": "[r9] cap obs"} if obs == "capture" else {"page": obs_page, "url": url, "tab": cur or "front"}
+        if req.get("autoClose"):
+            for tid in opened_in_batch: self.tabs.pop(tid, None)
         return out
 
 
@@ -253,14 +280,24 @@ class SearchMcpTests(unittest.TestCase):
 
             opt = cli.call("batch", {"steps": [{"do": "click", "match": "FAIL_ME", "optional": True}, {"do": "sleep", "ms": 1}]})
             self.assertFalse(opt.get("isError", False))
-            self.assertIn("skipped (optional)", opt["content"][0]["text"])
+            self.assertIn("1. click: skipped (missing)", opt["content"][0]["text"])
+            self.assertNotIn("1. click: ok", opt["content"][0]["text"])
+
+            opt_all = cli.call("batch", {"steps": [{"do": "click", "match": "FAIL_ME", "optional": True}], "output": "all"})
+            self.assertIn("1. click: skipped (missing)", opt_all["content"][0]["text"])
+            opt_last = cli.call("batch", {"steps": [{"do": "click", "match": "FAIL_ME", "optional": True}], "output": "last"})
+            self.assertIn("1. click: skipped (missing)", opt_last["content"][0]["text"])
+
+            keep_err = cli.call("batch", {"steps": [{"do": "click", "match": "FAIL_ME"}, {"do": "sleep", "ms": 1}], "stop_on_error": False})
+            self.assertTrue(keep_err.get("isError"))
+            self.assertIn("1. click: error: element not found", keep_err["content"][0]["text"])
 
             res = cli.call("batch", {"steps": [{"do": "open", "url": "https://img.test"}, {"do": "shot"}], "output": "last"})
             self.assertFalse(res.get("isError", False))
             img = next(b for b in res["content"] if b["type"] == "image")
             txt = next(b["text"] for b in res["content"] if b["type"] == "text")
             self.assertEqual(img["data"], SHOT_JPG_B64)
-            self.assertIn("tabId: t", txt)
+            self.assertIn("[tabId: t", txt)
             self.assertIn("scale=0.5", txt)
         finally:
             cli.close()
@@ -343,13 +380,177 @@ class SearchMcpTests(unittest.TestCase):
 
     def test_stdin_eof_exits_cleanly_with_hung_call(self) -> None:
         self.stub.hang_verbs["a.wait"] = 10.0
-        cli = _McpProc(self.stub.path, "--profile", "full")
+        cli = _McpProc(self.stub.path, "--profile", "full", env_extra={"SEARCH_MCP_SHUTDOWN_GRACE": "0.4"})
         cli.rpc("ping")
         cli.send({"jsonrpc": "2.0", "id": 88, "method": "tools/call", "params": {"name": "wait_for", "arguments": {"seconds": 10}}})
         self.assertTrue(self.stub.hang_entered.wait(2.0))
         t0 = time.monotonic()
         self.assertEqual(cli.close(), 0)
-        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertLess(time.monotonic() - t0, 1.5)
+
+    def test_cancel_during_web_browse_single_and_parallel_closes_all_tabs(self) -> None:
+        self.stub.hang_verbs["a.read"] = 10.0
+        cli = _McpProc(self.stub.path, "--profile", "gemini")
+        try:
+            cli.rpc("ping")
+            # Single URL cancel must still send a.close
+            cli.send({"jsonrpc": "2.0", "id": 101, "method": "tools/call", "params": {"name": "web_browse", "arguments": {"url": "https://hang1.test"}}})
+            self.assertTrue(self.stub.hang_entered.wait(2.0))
+            cli.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 101}})
+            r1 = cli._q.get(timeout=2.0)
+            self.assertEqual(r1["id"], 101)
+            self.assertTrue(r1["result"].get("isError"))
+            self.assertIn("cancelled", r1["result"]["content"][0]["text"].lower())
+            self.assertEqual(len(self.stub.tabs), 0)
+
+            # Parallel URLs cancel must close EVERY opened tab (0 leaks)
+            self.stub.hang_entered.clear()
+            self.stub.hang_count, self.stub.hang_target = 0, 2
+            cli.send({"jsonrpc": "2.0", "id": 102, "method": "tools/call", "params": {"name": "web_browse", "arguments": {"urls": ["https://p1.test", "https://p2.test"]}}})
+            self.assertTrue(self.stub.hang_entered.wait(2.0))
+            cli.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 102}})
+            r2 = cli._q.get(timeout=2.0)
+            self.assertEqual(r2["id"], 102)
+            self.assertTrue(r2["result"].get("isError"))
+            self.assertEqual(len(self.stub.tabs), 0)
+            closes = [r for r in self.stub.requests if r.get("do") == "a.close"]
+            self.assertEqual(len(closes), 3)
+        finally:
+            cli.close()
+
+    def test_batch_upload_paths_encodes_base64_files(self) -> None:
+        cli = _McpProc(self.stub.path, "--profile", "full")
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".txt")
+        try:
+            tmp.write(b"hello-upload")
+            tmp.close()
+            res = cli.call("batch", {"steps": [{"do": "upload", "selector": "#f", "paths": [tmp.name]}]})
+            self.assertFalse(res.get("isError", False))
+            breq = next(r for r in reversed(self.stub.requests) if r.get("do") == "a.batch")
+            st = breq["steps"][0]
+            self.assertEqual(st["do"], "a.upload")
+            self.assertNotIn("paths", st)
+            self.assertEqual(st["files"][0]["name"], os.path.basename(tmp.name))
+            self.assertEqual(st["files"][0]["data"], base64.b64encode(b"hello-upload").decode())
+        finally:
+            cli.close()
+            os.unlink(tmp.name)
+
+    def test_web_run_inner_open_auto_close_preserves_existing_tab_and_parity(self) -> None:
+        cli = _McpProc(self.stub.path, "--profile", "gemini")
+        try:
+            cli.call("web_tab", {"action": "open", "url": "https://keep.test"})
+            self.assertEqual(list(self.stub.tabs.keys()), ["t1"])
+            # Inner open with auto_close=True closes t2 in Swift, preserves t1, and keeps current["id"] == t1
+            r = cli.call("web_run", {"steps": [{"do": "open", "url": "https://temp.test"}, {"do": "click", "match": "Go"}], "auto_close": True})
+            self.assertFalse(r.get("isError", False))
+            self.assertEqual(list(self.stub.tabs.keys()), ["t1"])
+            breq = next(x for x in reversed(self.stub.requests) if x.get("do") == "a.batch")
+            self.assertTrue(breq.get("autoClose"))
+            self.assertEqual(breq.get("observe"), "read")  # default observe="diff" -> wire "read"
+            cli.call("web_inspect", {"what": "page"})
+            self.assertEqual(self.stub.requests[-1].get("id"), "t1")
+
+            # auto_close=False with top-level url emits [tabId: ...] in compact, all, and last
+            for out_mode in ("compact", "all", "last"):
+                kept = cli.call("web_run", {"url": "https://stay.test", "steps": [{"do": "sleep", "ms": 1}], "auto_close": False, "observe": "none", "output": out_mode})
+                self.assertIn("[tabId: t", kept["content"][0]["text"])
+                cli.call("web_tab", {"action": "close"})
+
+            # auto_close=True + observe="audit" defers close until Python finishes _audit()
+            aud = cli.call("web_run", {"steps": [{"do": "open", "url": "https://aud.test"}], "auto_close": True, "observe": "audit"})
+            self.assertFalse(aud.get("isError", False))
+            self.assertIn("Console errors (1)", aud["content"][0]["text"])
+            self.assertEqual(list(self.stub.tabs.keys()), ["t1"])
+
+            # a.read step seeds _snapshots so observe="diff" produces a real diff
+            self.stub.pages["t1|step"] = "[r1] btn Old\n[r2] link Same"
+            self.stub.pages["t1|obs"] = "[r2] link Same\n[r3] btn New"
+            diff_res = cli.call("web_run", {"tabId": "t1", "steps": [{"do": "read"}, {"do": "click", "match": "Go"}], "observe": "diff"})
+            diff_txt = diff_res["content"][0]["text"]
+            self.assertIn("- [r1] btn Old", diff_txt)
+            self.assertIn("+ [r3] btn New", diff_txt)
+
+            # console/network step formatting + observe="all" + output="errors"
+            logs = cli.call("web_run", {"steps": [{"do": "console", "onlyErrors": True}, {"do": "network", "onlyFailed": True}], "output": "all", "observe": "none"})
+            log_txt = logs["content"][0]["text"]
+            self.assertIn("[error] TypeError: boom", log_txt)
+            self.assertNotIn("[log] info", log_txt)
+            self.assertIn("500 GET fetch", log_txt)
+            self.assertNotIn("200 GET doc", log_txt)
+
+            obs_all = cli.call("web_run", {"steps": [{"do": "sleep", "ms": 1}], "observe": "all", "output": "errors"})
+            self.assertFalse(obs_all.get("isError", False))
+            self.assertEqual(self.stub.requests[-1].get("filter"), "all")
+        finally:
+            cli.close()
+
+    def test_region_wire_keys_shot_defaults_gif_and_forwarded_params(self) -> None:
+        cli = _McpProc(self.stub.path, "--profile", "full")
+        try:
+            cli.call("tabs_create", {"url": "https://fw.test", "wait": False, "seconds": 45})
+            open_req = self.stub.requests[-1]
+            self.assertEqual(open_req["wait"], False)
+            self.assertEqual(open_req["seconds"], 45.0)
+
+            cli.call("navigate", {"url": "https://fw2.test", "wait": False, "seconds": 12})
+            nav_req = self.stub.requests[-1]
+            self.assertEqual(nav_req["wait"], False)
+            self.assertEqual(nav_req["seconds"], 12.0)
+
+            cli.call("get_page_text", {"selector": "#article"})
+            self.assertEqual(self.stub.requests[-1].get("selector"), "#article")
+
+            cli.call("computer", {"action": "capture", "ref": "r3", "max": 25})
+            cap_req = self.stub.requests[-1]
+            self.assertEqual(cap_req.get("ref"), "r3")
+            self.assertEqual(cap_req.get("max"), 25)
+
+            cli.call("computer", {"action": "screenshot", "region": [10, 20, 110, 120]})
+            shot_req = self.stub.requests[-1]
+            self.assertEqual((shot_req["x"], shot_req["y"], shot_req["w"], shot_req["h"]), (10.0, 20.0, 100.0, 100.0))
+            self.assertNotIn("region", shot_req)
+
+            self.assertTrue(cli.call("computer", {"action": "screenshot", "region": [100, 20, 10, 120]}).get("isError"))
+            self.assertTrue(cli.call("computer", {"action": "screenshot", "region_norm": [0, 0, 0, 100]}).get("isError"))
+
+            # "shot" mode gets default scale=0.5 AND records GIF frame
+            cli.call("gif_creator", {"action": "start_recording"})
+            cli.call("browse", {"url": "https://gif.test", "mode": "shot"})
+            shot_reqs = [r for r in self.stub.requests if r.get("do") == "a.shot"]
+            self.assertEqual(shot_reqs[-1].get("scale"), 0.5)
+            stop_txt = cli.call("gif_creator", {"action": "stop_recording"})["content"][0]["text"]
+            self.assertIn("stopped with 1 frames", stop_txt)
+        finally:
+            cli.close()
+
+    def test_malformed_args_and_bad_regex_return_is_error_never_32603(self) -> None:
+        cli = _McpProc(self.stub.path, "--profile", "full")
+        try:
+            bad_calls = [
+                ("read_console_messages", {"pattern": "[unclosed"}),
+                ("read_network_requests", {"pattern": "*bad"}),
+                ("find", {}),
+                ("resize_page", {"width": 400}),
+                ("navigate", {}),
+                ("computer", {}),
+                ("computer", {"action": "left_click", "nth": "nope"}),
+                ("upload_file", {"ref": "r1"}),
+                ("batch", {}),
+                ("javascript_tool", {}),
+                ("read_page", {"max": "bad"}),
+                ("tabs_create", {"url": "https://x.test", "width": "wide", "height": 800}),
+            ]
+            for tool_name, arguments in bad_calls:
+                resp = cli.rpc("tools/call", {"name": tool_name, "arguments": arguments})
+                self.assertNotIn("error", resp, f"{tool_name}({arguments}) raised JSON-RPC error: {resp}")
+                self.assertTrue(resp["result"].get("isError"), f"{tool_name}({arguments}) did not set isError")
+            # Non-dict arguments also returns isError, never -32603
+            resp_list = cli.rpc("tools/call", {"name": "find", "arguments": ["bad"]})
+            self.assertNotIn("error", resp_list)
+            self.assertTrue(resp_list["result"].get("isError"))
+        finally:
+            cli.close()
 
     def test_auto_spill_24kb_private_0600(self) -> None:
         big = "line-payload-0123456789\n" * 1300  # ~31.2 KB > 24 KB

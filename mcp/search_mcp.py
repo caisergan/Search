@@ -20,7 +20,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, wait as _wait_futures
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 VERSION, PATIENCE, MAX_WORKERS, DEFAULT_SPILL = "2.0.0", 10, 8, 24_000
-SHUTDOWN_GRACE = float(os.environ.get("SEARCH_MCP_SHUTDOWN_GRACE", "1.0"))
+SHUTDOWN_GRACE = float(os.environ.get("SEARCH_MCP_SHUTDOWN_GRACE", "5.0"))
 WORLD = os.environ.get("SEARCH_WORLD", "").strip().lower()
 PROFILE = os.environ.get("SEARCH_MCP_PROFILE", "full").strip().lower()
 PROFILE = PROFILE if PROFILE in ("full", "gemini") else "full"
@@ -266,42 +266,81 @@ def _pick(args: Dict[str, Any], *keys: str, default: Any = None) -> Any:
     return next((args[k] for k in keys if args.get(k) is not None), default)
 
 def _num(val: Any, label: str, *, minimum: Optional[float] = None) -> float:
-    if isinstance(val, bool):
-        raise Refused(f"{label} must be a number")
-    try:
-        n = float(val)
-    except (TypeError, ValueError) as exc:
-        raise Refused(f"{label} must be a number") from exc
-    if not math.isfinite(n) or (minimum is not None and n < minimum):
-        raise Refused(f"{label} out of range")
+    if isinstance(val, bool): raise Refused(f"{label} must be a number")
+    try: n = float(val)
+    except (TypeError, ValueError) as exc: raise Refused(f"{label} must be a number") from exc
+    if not math.isfinite(n) or (minimum is not None and n < minimum): raise Refused(f"{label} out of range")
     return n
 
+def _int(val: Any, label: str, *, minimum: Optional[int] = None) -> int:
+    if isinstance(val, bool) or (isinstance(val, float) and (not math.isfinite(val) or not val.is_integer())):
+        raise Refused(f"{label} must be an integer")
+    try: n = int(val)
+    except (TypeError, ValueError) as exc: raise Refused(f"{label} must be an integer") from exc
+    if minimum is not None and n < minimum: raise Refused(f"{label} out of range")
+    return n
+
+def _req_str(args: Dict[str, Any], key: str, tool: str) -> str:
+    val = args.get(key)
+    if not isinstance(val, str) or not val.strip(): raise Refused(f"{tool} requires non-empty '{key}'")
+    return val
+
+def _regex(pattern: Any) -> re.Pattern:
+    if not isinstance(pattern, str): raise Refused("pattern must be a string")
+    try: return re.compile(pattern)
+    except re.error as exc: raise Refused(f"invalid regex: {exc}") from exc
+
 def _xy(val: Any, label: str) -> Tuple[float, float]:
-    if not isinstance(val, (list, tuple)) or len(val) != 2:
-        raise Refused(f"{label} must be [x, y]")
+    if not isinstance(val, (list, tuple)) or len(val) != 2: raise Refused(f"{label} must be [x, y]")
     return _num(val[0], label), _num(val[1], label)
+
+def _region(val: Any) -> Dict[str, float]:
+    if not isinstance(val, (list, tuple)) or len(val) != 4: raise Refused("region must be [x0, y0, x1, y1]")
+    x0, y0, x1, y1 = (_num(v, "region") for v in val)
+    if x1 <= x0 or y1 <= y0: raise Refused("region requires x1 > x0 and y1 > y0")
+    return {"x": x0, "y": y0, "w": x1 - x0, "h": y1 - y0}
+
+def _region_norm(val: Any) -> List[float]:
+    if not isinstance(val, (list, tuple)) or len(val) != 4: raise Refused("region_norm must be [nx, ny, nw, nh]")
+    nx, ny, nw, nh = (_num(v, "region_norm", minimum=0.0) for v in val)
+    if nx > 1000 or ny > 1000 or nw <= 0 or nw > 1000 or nh <= 0 or nh > 1000:
+        raise Refused("region_norm must be in 0..1000 with nw > 0 and nh > 0")
+    return [nx, ny, nw, nh]
+
+def _encode_files(paths: Any) -> List[Dict[str, str]]:
+    if not isinstance(paths, list) or not paths: raise Refused("paths must be a non-empty list")
+    files, total = [], 0
+    for p in paths:
+        if not isinstance(p, str) or not p.strip(): raise Refused("each path must be a non-empty string")
+        fp = os.path.expanduser(p)
+        try:
+            with open(fp, "rb") as f: data = f.read()
+        except OSError as exc: raise Refused(f"cannot read file {p!r}: {exc}") from exc
+        total += len(data)
+        if total > 24_000_000: raise Refused("more than 24 MB — upload fewer or smaller files")
+        files.append({"name": os.path.basename(fp), "type": mimetypes.guess_type(fp)[0] or "", "data": base64.b64encode(data).decode()})
+    return files
 
 def tab_of(args: Dict[str, Any]) -> Optional[str]:
     with _state_lock:
-        if args.get("tabId"):
-            current["id"] = str(args["tabId"])
+        if args.get("tabId"): current["id"] = str(args["tabId"])
         return current["id"]
 
 def with_tab(req: Dict[str, Any], args: Dict[str, Any], *, tab_id: Optional[str] = None) -> Dict[str, Any]:
     tid = tab_id if tab_id is not None else tab_of(args)
-    if tid:
-        req["id"] = tid
+    if tid: req["id"] = tid
     return req
 
 def _close_quietly(tab_id: Optional[str]) -> None:
-    if not tab_id:
-        return
+    if not tab_id: return
+    prev = getattr(_ctx, "req_id", None)
+    _ctx.req_id = None
     try: ask({"do": "a.close", "id": tab_id}, timeout=15, check_ok=False)
     except Exception: pass
+    finally: _ctx.req_id = prev
     _snapshots.invalidate(tab_id)
     with _state_lock:
-        if current["id"] == tab_id:
-            current["id"] = None
+        if current["id"] == tab_id: current["id"] = None
 
 def text(val: Any) -> Dict[str, str]:
     return {"type": "text", "text": val if isinstance(val, str) else json.dumps(val, ensure_ascii=False, indent=1)}
@@ -353,21 +392,35 @@ def spot(args: Dict[str, Any], ans: Any) -> Optional[List[float]]:
 
 def _apply_target(req: Dict[str, Any], args: Dict[str, Any]) -> Dict[str, Any]:
     req.update({k: args[k] for k in ("ref", "selector", "match", "role") if args.get(k) is not None})
-    if args.get("nth") is not None: req["nth"] = int(args["nth"])
+    if args.get("nth") is not None: req["nth"] = _int(args["nth"], "nth", minimum=0)
     if args.get("exact") is not None: req["exact"] = bool(args["exact"])
-    if _pick(args, "wait_ms", "waitMs") is not None: req["waitMs"] = int(_pick(args, "wait_ms", "waitMs"))
+    if _pick(args, "wait_ms", "waitMs") is not None: req["waitMs"] = _int(_pick(args, "wait_ms", "waitMs"), "wait_ms", minimum=0)
     if args.get("coordinate") is not None: req["x"], req["y"] = _xy(args["coordinate"], "coordinate")
     if args.get("norm") is not None: req["norm"] = list(_xy(args["norm"], "norm"))
     if args.get("settle") is not None: req["settle"] = bool(args["settle"])
     return req
 
 
-def plain(verb: str, ans: Dict[str, Any]) -> str:
-    clean = {k: v for k, v in ans.items() if k not in ("dialogs", "opened", "tab", "ok", "image", "jpeg", "webp")}
-    if verb in ("a.read", "a.capture"):
-        return str(ans.get("page", ""))
-    if verb == "a.find":
-        return "\n".join(ans.get("found", [])) or "nothing found"
+def _fmt_console(a: Dict[str, Any], *, only_err: bool = False, pattern: Optional[str] = None, limit: int = 100) -> Tuple[str, int]:
+    msgs = [m for m in a.get("messages", []) if not only_err or m.get("level") in ("error", "exception")]
+    if pattern: rx = _regex(pattern); msgs = [m for m in msgs if rx.search(str(m.get("text", "")))]
+    lines = [f"[{m.get('level', 'log')}] {m.get('text', '')}" for m in msgs[-limit:]]
+    return ("listening from now on — earlier messages were not heard\n" if a.get("since") == "now" else "") + ("\n".join(lines) or "no messages"), len(lines)
+
+def _fmt_network(a: Dict[str, Any], *, only_fail: bool = False, pattern: Optional[str] = None, limit: int = 100) -> Tuple[str, int]:
+    reqs = [r for r in a.get("requests", []) if not only_fail or r.get("failed") or (r.get("status") or 0) >= 400]
+    if pattern: rx = _regex(pattern); reqs = [r for r in reqs if rx.search(str(r.get("url", "")))]
+    rows = [
+        f"{('FAILED (' + str(r['failed']) + ')') if r.get('failed') else r.get('status', '—')} {r.get('method', 'GET')} {r.get('type', '')}"
+        + (f" {r['ms']}ms" if r.get("ms") is not None else "") + (f" {r['bytes']}B" if r.get("bytes") else "") + f" {r.get('url', '')}"
+        for r in reqs[-limit:]
+    ]
+    return ("listening from now on — only initial page files are listed\n" if a.get("since") == "now" else "") + ("\n".join(rows) or "no requests"), len(rows)
+
+def plain(verb: str, ans: Dict[str, Any], step: Optional[Dict[str, Any]] = None) -> str:
+    if ans.get("skipped") or "skippedError" in ans: return f"skipped ({ans.get('skippedError') or ans.get('error') or 'optional'})"
+    if verb in ("a.read", "a.capture"): return str(ans.get("page", ""))
+    if verb == "a.find": return "\n".join(ans.get("found", [])) or "nothing found"
     if verb == "a.text":
         head = f"{ans.get('title') or '—'} — {ans.get('url') or ''}".rstrip(" —")
         return (f"{head}\n\n{ans.get('text', '')}" if head else str(ans.get("text", ""))) + ("\n[… cut]" if ans.get("truncated") else "")
@@ -377,17 +430,22 @@ def plain(verb: str, ans: Dict[str, Any]) -> str:
     if verb in ("a.navigate", "a.open"):
         out = f"{ans.get('id') or ans.get('tab') or ''}: {ans.get('title') or '—'} — {ans.get('url') or ''}"
         return out + (f"\nfailed: {ans['failure']}" if ans.get("failure") else "") + ("\n(still loading)" if ans.get("timeout") else "")
-    scale = ans.get("scale") or ans.get("density") or 1
-    return f"screenshot (scale={scale})" if verb == "a.shot" else json.dumps(clean or {"ok": True}, ensure_ascii=False)
+    if verb in ("a.console", "a.network"):
+        st = step or {}
+        lim = _int(st["limit"], "limit", minimum=1) if st.get("limit") is not None else 100
+        if verb == "a.console": return _fmt_console(ans, only_err=bool(_pick(st, "onlyErrors", "only_errors", default=False)), pattern=st.get("pattern"), limit=lim)[0]
+        return _fmt_network(ans, only_fail=bool(_pick(st, "onlyFailed", "failed_only", default=False)), pattern=st.get("pattern"), limit=lim)[0]
+    clean = {k: v for k, v in ans.items() if k not in ("dialogs", "opened", "tab", "ok", "image", "jpeg", "webp")}
+    return f"screenshot (scale={ans.get('scale') or ans.get('density') or 1})" if verb == "a.shot" else json.dumps(clean or {"ok": True}, ensure_ascii=False)
 
 
-def said(verb: str, ans: Dict[str, Any]) -> str:
+def said(verb: str, ans: Dict[str, Any], step: Optional[Dict[str, Any]] = None) -> str:
     extra = [
         f"the page asked ({d.get('kind')}): {d.get('message')} — {'accepted' if d.get('accepted') else 'refused'}"
         + (f", answered “{d['answered']}”" if d.get("answered") else "")
         for d in (ans.get("dialogs") or [])
     ] + [f"the page opened a new tab: {t}" for t in (ans.get("opened") or [])]
-    return plain(verb, ans) + ("\n" + "\n".join(extra) if extra else "")
+    return plain(verb, ans, step=step) + ("\n" + "\n".join(extra) if extra else "")
 
 
 # MARK: - Strict Schemas (Gemini <=6 KB, Full <=15 KB)
@@ -395,7 +453,7 @@ def said(verb: str, ans: Dict[str, Any]) -> str:
 _S, _B, _N, _I = {"type": "string"}, {"type": "boolean"}, {"type": "number"}, {"type": "integer"}
 _XY, _SL = {"type": "array", "items": _N}, {"type": "array", "items": _S}
 _RO, _RW, _DEL = {"readOnlyHint": True, "destructiveHint": False}, {"readOnlyHint": False, "destructiveHint": False}, {"readOnlyHint": False, "destructiveHint": True}
-_OBS = ["none", "read", "viewport", "diff", "text", "reader", "shot", "capture", "audit"]
+_OBS = ["none", "read", "all", "viewport", "diff", "text", "reader", "shot", "capture", "audit"]
 _MODES = ["interactive", "read", "all", "text", "reader", "shot", "capture", "audit", "js"]
 _FILT = {"type": "string", "enum": ["interactive", "all"]}
 _WAIT_SCHEMA = {"type": "object", "properties": {"selector": _S, "text": _S, "idle": _B, "gone": _B, "url": _S, "seconds": _N}}
@@ -447,7 +505,7 @@ GEMINI_TOOLS: List[Dict[str, Any]] = [
     _tool("web_run", "Run steps in 1 call (optional url opens & auto-closes in finally). Supports match/role/selector/ref/norm, optional, settle, observe.", {
         "url": _S, "tabId": _S, "steps": {"type": "array", "items": _STEP_SCHEMA}, "observe": {"type": "string", "enum": _OBS},
         "auto_close": _B, "private": _B, "mobile": _B, "stop_on_error": _B, "settle": _B,
-        "output": {"type": "string", "enum": ["compact", "last", "all"]}, "max_chars": _I,
+        "output": {"type": "string", "enum": ["compact", "last", "all", "errors"]}, "max_chars": _I,
     }, ("steps",)),
     _tool("web_inspect", "Read-only inspect: tabs|page|diff|find|text|reader|console|network|audit|shot|capture (SoM [rN]).", {
         "what": {"type": "string", "enum": ["tabs", "page", "diff", "find", "text", "reader", "console", "network", "audit", "shot", "capture"]},
@@ -460,7 +518,7 @@ GEMINI_TOOLS: List[Dict[str, Any]] = [
     }, ("code",)),
     _tool("web_tab", "Tab lifecycle: list|open|close|show|resize|dialog|upload|gif.", {
         "action": {"type": "string", "enum": ["list", "open", "close", "show", "resize", "dialog", "upload", "gif"]},
-        "tabId": _S, "url": _S, "show": _B, "private": _B, "mobile": _B, "width": _N, "height": _N,
+        "tabId": _S, "url": _S, "show": _B, "private": _B, "mobile": _B, "wait": _B, "seconds": _N, "width": _N, "height": _N,
         "accept": _B, "text": _S, "ref": _S, "selector": _S, "match": _S, "paths": _SL, "imageId": _S,
         "filename": _S, "gif_action": {"type": "string", "enum": ["start_recording", "stop_recording", "export", "clear"]},
     }, ("action",)),
@@ -469,7 +527,7 @@ GEMINI_TOOLS: List[Dict[str, Any]] = [
 FULL_TOOLS: List[Dict[str, Any]] = [
     _tool("browse", "Open url or <=12 urls in parallel, wait, extract (interactive|read|all|text|reader|shot|capture|audit|js), auto-close.", _BROWSE_PROPS),
     _tool("tabs_context", "List accessible Search tabs (id, mark, title, url, state).", {}, (), _RO),
-    _tool("tabs_create", "Open agent tab at url (1280x800). mobile: iPhone UA; private: empty cookies; show: focus.", {"url": _S, "show": _B, "width": _N, "height": _N, "mobile": _B, "private": _B}, ("url",)),
+    _tool("tabs_create", "Open agent tab at url (1280x800). mobile: iPhone UA; private: empty cookies; show: focus.", {"url": _S, "show": _B, "width": _N, "height": _N, "mobile": _B, "private": _B, "wait": _B, "seconds": _N}, ("url",)),
     _tool("resize_page", "Resize agent tab (e.g. 390x844 mobile:true).", {"tabId": _S, "width": _N, "height": _N, "mobile": _B}, ("width", "height")),
     _tool("tabs_close", "Close an agent tab.", {"tabId": _S}, (), _DEL),
     _tool("tab_show", "Bring a tab to the front of Search's window.", {"tabId": _S}),
@@ -479,7 +537,7 @@ FULL_TOOLS: List[Dict[str, Any]] = [
         "viewport_only": _B, "coords": _B, "compact": _B, "diff": _B, "max_chars": _I,
     }, (), _RO),
     _tool("find", "Find elements by text, label, placeholder, role, id, or name.", {"tabId": _S, "query": _S, "max": _I}, ("query",), _RO),
-    _tool("get_page_text", "Extract page text (mode: full|reader), or text under ref.", {"tabId": _S, "ref": _S, "mode": {"type": "string", "enum": ["full", "reader"]}, "max": _I, "max_chars": _I}, (), _RO),
+    _tool("get_page_text", "Extract page text (mode: full|reader), or text under ref/selector.", {"tabId": _S, "ref": _S, "selector": _S, "mode": {"type": "string", "enum": ["full", "reader"]}, "max": _I, "max_chars": _I}, (), _RO),
     _tool("computer", "Mouse/keyboard/screenshot/capture actions. Prefer ref/selector/match/norm. screenshot defaults scale=0.5; capture returns SoM [rN] shot+refs; key accepts key/text.", {
         "tabId": _S,
         "action": {"type": "string", "enum": ["screenshot", "capture", "zoom", "left_click", "double_click", "triple_click", "right_click", "hover", "left_click_drag", "type", "key", "scroll", "scroll_to", "wait"]},
@@ -488,7 +546,7 @@ FULL_TOOLS: List[Dict[str, Any]] = [
         "text": _S, "key": _S, "keys": _B, "modifiers": _S, "repeat": _I,
         "scroll_direction": {"type": "string", "enum": ["up", "down", "left", "right"]}, "scroll_amount": _N, "duration": _N,
         "region": _XY, "region_norm": _XY, "scale": _N, "quality": _N, "max_dim": _I, "annotate": _B,
-        "inline": _B, "save_to_disk": _B, "settle": _B, "filter": _FILT, "viewport_only": _B, "coords": _B, "compact": _B,
+        "inline": _B, "save_to_disk": _B, "settle": _B, "filter": _FILT, "viewport_only": _B, "coords": _B, "compact": _B, "max": _I,
     }, ("action",)),
     _tool("form_input", "Set text field, select, checkbox, or radio by ref, selector, or match.", {
         "tabId": _S, "ref": _S, "selector": _S, "match": _S, "role": _S, "nth": _I, "exact": _B, "wait_ms": _I, "settle": _B, "value": _S,
@@ -507,7 +565,7 @@ FULL_TOOLS: List[Dict[str, Any]] = [
     _tool("read_network_requests", "Read document, asset, fetch, and XHR requests with status, timing, and failures.", {"tabId": _S, "pattern": _S, "onlyFailed": _B, "clear": _B, "limit": _I, "max_chars": _I}, (), _RO),
     _tool("batch", "Run multiple steps in 1 call (open/close/navigate/wait/sleep/read/find/text/js/click/hover/type/fill/key/scroll/drag/shot/capture/etc).", {
         "tabId": _S, "steps": {"type": "array", "items": _STEP_SCHEMA}, "keepGoing": _B, "stop_on_error": _B,
-        "auto_close": _B, "observe": {"type": "string", "enum": _OBS}, "output": {"type": "string", "enum": ["compact", "last", "all"]},
+        "auto_close": _B, "observe": {"type": "string", "enum": _OBS}, "output": {"type": "string", "enum": ["compact", "last", "all", "errors"]},
         "settle": _B, "max_chars": _I,
     }, ("steps",)),
 ]
@@ -535,25 +593,29 @@ _STEP_VERBS = {v: f"a.{v}" for v in (
     "show", "dialog", "dialogs", "upload",
 )}
 _SETTLE_VERBS = {"a.click", "a.type", "a.key", "a.drag", "a.fill"}
+_READ_LAST = {"close", "read", "find", "text", "js", "shot", "capture", "console", "network"}
 
 
 def _step(raw: Dict[str, Any], *, default_settle: Optional[bool] = None) -> Dict[str, Any]:
-    if not isinstance(raw, dict):
-        raise Refused("each step must be an object")
+    if not isinstance(raw, dict): raise Refused("each step must be an object")
     s = dict(raw)
     verb_raw = str(s.pop("do", None) or s.pop("cmd", None) or "").strip()
     short = verb_raw[2:] if verb_raw.startswith("a.") else verb_raw
-    if short not in _STEP_VERBS:
-        raise Refused(f"batch: unknown step “{verb_raw}”")
+    if short not in _STEP_VERBS: raise Refused(f"batch: unknown step “{verb_raw}”")
     wv = _STEP_VERBS[short]
     s.pop("world", None)
-    if s.get("coordinate") is not None:
-        s["x"], s["y"] = _xy(s.pop("coordinate"), "coordinate")
-    if s.get("to_coordinate") is not None:
-        s["toX"], s["toY"] = _xy(s.pop("to_coordinate"), "to_coordinate")
-    for src, dst in (("to_ref", "toRef"), ("to_norm", "toNorm"), ("wait_ms", "waitMs"), ("viewport_only", "viewportOnly"), ("max_dim", "maxDim"), ("region_norm", "regionNorm"), ("modifiers", "mods")):
-        if s.get(src) is not None and dst not in s:
-            s[dst] = s.pop(src)
+    if s.get("coordinate") is not None: s["x"], s["y"] = _xy(s.pop("coordinate"), "coordinate")
+    if s.get("to_coordinate") is not None: s["toX"], s["toY"] = _xy(s.pop("to_coordinate"), "to_coordinate")
+    for src, dst in (("to_ref", "toRef"), ("to_norm", "toNorm"), ("wait_ms", "waitMs"), ("viewport_only", "viewportOnly"), ("max_dim", "maxDim"), ("region_norm", "regionNorm"), ("modifiers", "mods"), ("only_errors", "onlyErrors"), ("failed_only", "onlyFailed")):
+        if s.get(src) is not None and dst not in s: s[dst] = s.pop(src)
+    if s.get("norm") is not None: s["norm"] = list(_xy(s["norm"], "norm"))
+    if s.get("toNorm") is not None: s["toNorm"] = list(_xy(s["toNorm"], "to_norm"))
+    if s.get("region") is not None: s.update(_region(s.pop("region")))
+    if s.get("regionNorm") is not None: s["regionNorm"] = _region_norm(s["regionNorm"])
+    if s.get("nth") is not None: s["nth"] = _int(s["nth"], "nth", minimum=0)
+    if s.get("waitMs") is not None: s["waitMs"] = _int(s["waitMs"], "wait_ms", minimum=0)
+    if s.get("maxDim") is not None: s["maxDim"] = _int(s["maxDim"], "max_dim", minimum=1)
+    if s.get("pattern") is not None: _regex(s["pattern"])
     if wv == "a.key":
         s["keys"] = str(s.get("keys") if isinstance(s.get("keys"), str) else (s.pop("key", None) or s.pop("text", None) or ""))
     elif wv == "a.sleep":
@@ -561,10 +623,9 @@ def _step(raw: Dict[str, Any], *, default_settle: Optional[bool] = None) -> Dict
     elif wv == "a.scroll" and "direction" in s:
         d, amt = str(s.pop("direction")), _num(s.pop("amount", 3), "amount") * 100
         s["dx"], s["dy"] = {"left": -amt, "right": amt}.get(d, 0), {"up": -amt, "down": amt}.get(d, 0)
-    elif wv == "a.navigate" and s.get("url") in _NAV_GO:
-        s.setdefault("go", s["url"])
-    if default_settle is not None and wv in _SETTLE_VERBS and "settle" not in s:
-        s["settle"] = default_settle
+    elif wv == "a.navigate" and s.get("url") in _NAV_GO: s.setdefault("go", s["url"])
+    elif wv == "a.upload" and "paths" in s and "files" not in s: s["files"] = _encode_files(s.pop("paths"))
+    if default_settle is not None and wv in _SETTLE_VERBS and "settle" not in s: s["settle"] = default_settle
     s["do"] = wv
     return s
 
@@ -601,7 +662,7 @@ def _read_page(args: Dict[str, Any], *, tab_id: Optional[str] = None, force_diff
     filt, selector = str(args.get("filter") or "interactive"), str(args.get("selector") or "")
     vp = bool(_pick(args, "viewport_only", "viewportOnly", default=default_vp))
     req.update({k: args[k] for k in ("filter", "ref", "selector") if args.get(k)})
-    req.update({k: int(args[k]) for k in ("depth", "max") if args.get(k) is not None})
+    req.update({k: _int(args[k], k, minimum=0) for k in ("depth", "max") if args.get(k) is not None})
     if vp or _pick(args, "viewport_only", "viewportOnly") is not None:
         req["viewportOnly"] = vp
     req.update({k: bool(args[k]) for k in ("coords", "compact") if args.get(k) is not None})
@@ -613,45 +674,38 @@ def _read_page(args: Dict[str, Any], *, tab_id: Optional[str] = None, force_diff
     else:
         _snapshots.seed(tab_key, url, page, filt=filt, sel=selector, vp=vp)
         rendered = said("a.read", a)
-    cap = int(_pick(args, "max_chars", "maxChars", default=default_spill))
+    cap = _int(_pick(args, "max_chars", "maxChars", default=default_spill), "max_chars", minimum=0)
     return [text(_spill(rendered, cap) if cap else rendered)]
 
 
 def _get_page_text(args: Dict[str, Any], *, tab_id: Optional[str] = None, force_mode: Optional[str] = None, default_spill: int = DEFAULT_SPILL) -> List[Dict[str, Any]]:
-    req = with_tab({"do": "a.text", **({"mode": force_mode or args["mode"]} if (force_mode or args.get("mode")) else {}), **({"ref": args["ref"]} if args.get("ref") is not None else {}), **({"max": int(args["max"])} if args.get("max") is not None else {})}, args, tab_id=tab_id)
+    req = with_tab({
+        "do": "a.text",
+        **({"mode": force_mode or args["mode"]} if (force_mode or args.get("mode")) else {}),
+        **({"ref": args["ref"]} if args.get("ref") is not None else {}),
+        **({"selector": args["selector"]} if args.get("selector") else {}),
+        **({"max": _int(args["max"], "max", minimum=1)} if args.get("max") is not None else {}),
+    }, args, tab_id=tab_id)
     rendered = said("a.text", ask(req))
-    cap = int(_pick(args, "max_chars", "maxChars", default=default_spill))
+    cap = _int(_pick(args, "max_chars", "maxChars", default=default_spill), "max_chars", minimum=0)
     return [text(_spill(rendered, cap) if cap else rendered)]
 
 
-def _read_console(args: Dict[str, Any], *, tab_id: Optional[str] = None, default_spill: int = DEFAULT_SPILL) -> Tuple[str, int]:
-    only_err = bool(_pick(args, "onlyErrors", "only_errors", default=False))
-    a = ask(with_tab({"do": "a.console", "clear": bool(args.get("clear")), **({"onlyErrors": True} if only_err else {})}, args, tab_id=tab_id))
-    msgs = [m for m in a.get("messages", []) if not only_err or m.get("level") in ("error", "exception")]
-    if args.get("pattern"):
-        rx = re.compile(args["pattern"])
-        msgs = [m for m in msgs if rx.search(str(m.get("text", "")))]
-    lines = [f"[{m.get('level', 'log')}] {m.get('text', '')}" for m in msgs[-int(args.get("limit") or 100):]]
-    body = ("listening from now on — earlier messages were not heard\n" if a.get("since") == "now" else "") + ("\n".join(lines) or "no messages")
-    cap = int(_pick(args, "max_chars", "maxChars", default=default_spill))
-    return (_spill(body, cap) if cap else body), len(lines)
+def _read_log(kind: str, args: Dict[str, Any], *, tab_id: Optional[str] = None, default_spill: int = DEFAULT_SPILL) -> Tuple[str, int]:
+    is_con = kind == "console"
+    flag = bool(_pick(args, *("onlyErrors", "only_errors") if is_con else ("onlyFailed", "failed_only"), default=False))
+    pat, lim = args.get("pattern"), (_int(args["limit"], "limit", minimum=1) if args.get("limit") is not None else 100)
+    if pat is not None: _regex(pat)
+    a = ask(with_tab({"do": f"a.{kind}", "clear": bool(args.get("clear")), **({("onlyErrors" if is_con else "onlyFailed"): True} if flag else {})}, args, tab_id=tab_id))
+    body, count = (_fmt_console(a, only_err=flag, pattern=pat, limit=lim) if is_con else _fmt_network(a, only_fail=flag, pattern=pat, limit=lim))
+    cap = _int(_pick(args, "max_chars", "maxChars", default=default_spill), "max_chars", minimum=0)
+    return (_spill(body, cap) if cap else body), count
 
+def _read_console(args: Dict[str, Any], *, tab_id: Optional[str] = None, default_spill: int = DEFAULT_SPILL) -> Tuple[str, int]:
+    return _read_log("console", args, tab_id=tab_id, default_spill=default_spill)
 
 def _read_network(args: Dict[str, Any], *, tab_id: Optional[str] = None, default_spill: int = DEFAULT_SPILL) -> Tuple[str, int]:
-    only_fail = bool(_pick(args, "onlyFailed", "failed_only", default=False))
-    a = ask(with_tab({"do": "a.network", "clear": bool(args.get("clear")), **({"onlyFailed": True} if only_fail else {})}, args, tab_id=tab_id))
-    reqs = [r for r in a.get("requests", []) if not only_fail or r.get("failed") or (r.get("status") or 0) >= 400]
-    if args.get("pattern"):
-        rx = re.compile(args["pattern"])
-        reqs = [r for r in reqs if rx.search(str(r.get("url", "")))]
-    rows = [
-        f"{('FAILED (' + str(r['failed']) + ')') if r.get('failed') else r.get('status', '—')} {r.get('method', 'GET')} {r.get('type', '')}"
-        + (f" {r['ms']}ms" if r.get("ms") is not None else "") + (f" {r['bytes']}B" if r.get("bytes") else "") + f" {r.get('url', '')}"
-        for r in reqs[-int(args.get("limit") or 100):]
-    ]
-    body = ("listening from now on — only initial page files are listed\n" if a.get("since") == "now" else "") + ("\n".join(rows) or "no requests")
-    cap = int(_pick(args, "max_chars", "maxChars", default=default_spill))
-    return (_spill(body, cap) if cap else body), len(rows)
+    return _read_log("network", args, tab_id=tab_id, default_spill=default_spill)
 
 
 def _audit(args: Dict[str, Any], *, tab_id: Optional[str] = None, default_spill: int = DEFAULT_SPILL) -> str:
@@ -659,33 +713,32 @@ def _audit(args: Dict[str, Any], *, tab_id: Optional[str] = None, default_spill:
     con_txt, con_n = _read_console({"onlyErrors": True, "limit": 50, "tabId": args.get("tabId")}, tab_id=tab_id, default_spill=0)
     net_txt, net_n = _read_network({"onlyFailed": True, "limit": 50, "tabId": args.get("tabId")}, tab_id=tab_id, default_spill=0)
     out = f"{page_txt}\n\n--- Console errors ({con_n}) ---\n{con_txt}\n\n--- Failed requests ({net_n}) ---\n{net_txt}"
-    cap = int(_pick(args, "max_chars", "maxChars", default=default_spill))
+    cap = _int(_pick(args, "max_chars", "maxChars", default=default_spill), "max_chars", minimum=0)
     return _spill(out, cap) if cap else out
 
 
 def _shot(args: Dict[str, Any], *, tab_id: Optional[str] = None, capture: bool = False, action: str = "screenshot", default_inline: bool = True, default_spill: int = DEFAULT_SPILL) -> List[Dict[str, Any]]:
     req = with_tab({"do": "a.capture" if capture else "a.shot"}, args, tab_id=tab_id)
-    scale = _num(args["scale"], "scale", minimum=0.1) if args.get("scale") is not None else (0.5 if action in ("screenshot", "capture") else None)
+    scale = _num(args["scale"], "scale", minimum=0.1) if args.get("scale") is not None else (0.5 if action in ("screenshot", "shot", "capture") else None)
     if scale is not None: req["scale"] = scale
     if args.get("quality") is not None: req["quality"] = _num(args["quality"], "quality", minimum=0.1)
-    if _pick(args, "max_dim", "maxDim") is not None: req["maxDim"] = int(_pick(args, "max_dim", "maxDim"))
+    if _pick(args, "max_dim", "maxDim") is not None: req["maxDim"] = _int(_pick(args, "max_dim", "maxDim"), "max_dim", minimum=1)
     rn = _pick(args, "region_norm", "regionNorm")
     if capture:
         req["annotate"] = True if args.get("annotate") is None else bool(args["annotate"])
-        req.update({k: args[k] for k in ("filter", "selector") if args.get(k) is not None})
+        req.update({k: args[k] for k in ("filter", "selector", "ref") if args.get(k) is not None})
+        if args.get("max") is not None: req["max"] = _int(args["max"], "max", minimum=1)
         if _pick(args, "viewport_only", "viewportOnly") is not None: req["viewportOnly"] = bool(_pick(args, "viewport_only", "viewportOnly"))
         req.update({k: bool(args[k]) for k in ("coords", "compact") if args.get(k) is not None})
     elif action == "zoom":
-        if rn is not None: req["regionNorm"] = [_num(v, "region_norm") for v in rn]
-        elif isinstance(args.get("region"), (list, tuple)) and len(args["region"]) == 4:
-            x0, y0, x1, y1 = (_num(v, "region") for v in args["region"])
-            req.update(region=[x0, y0, x1, y1], x=min(x0, x1), y=min(y0, y1), w=abs(x1 - x0), h=abs(y1 - y0))
+        if rn is not None: req["regionNorm"] = _region_norm(rn)
+        elif args.get("region") is not None: req.update(_region(args["region"]))
         else: raise Refused("zoom needs region [x0, y0, x1, y1] or region_norm")
     else:
         _apply_target(req, args)
         if args.get("annotate") is not None: req["annotate"] = bool(args["annotate"])
-        if args.get("region") is not None: req["region"] = [_num(v, "region") for v in args["region"]]
-        if rn is not None: req["regionNorm"] = [_num(v, "region_norm") for v in rn]
+        if args.get("region") is not None: req.update(_region(args["region"]))
+        if rn is not None: req["regionNorm"] = _region_norm(rn)
     try:
         a = ask(req)
     except Refused as exc:
@@ -693,17 +746,20 @@ def _shot(args: Dict[str, Any], *, tab_id: Optional[str] = None, capture: bool =
             a = {**ask(with_tab({"do": "a.shot", "scale": scale or 0.5}, args, tab_id=tab_id)), **ask(with_tab({"do": "a.read"}, args, tab_id=tab_id))}
         else: raise
     inline = default_inline if args.get("inline") is None else bool(args["inline"])
-    cap = int(_pick(args, "max_chars", "maxChars", default=default_spill))
+    cap = _int(_pick(args, "max_chars", "maxChars", default=default_spill), "max_chars", minimum=0)
     extra = (_spill(str(a.get("page", "")), cap) if cap else str(a.get("page", ""))) if capture else ""
-    if action == "screenshot" and not args.get("ref") and not capture: frame(args, "screenshot", answer=a)
+    if action in ("screenshot", "shot") and not args.get("ref") and not capture: frame(args, "screenshot", answer=a)
     return _format_shot(a, action=action, ref=None if capture else args.get("ref"), inline=inline, save_to_disk=bool(args.get("save_to_disk")), extra=extra)
 
 
-def _open_tab(url: str, *, private: bool = False, mobile: bool = False, show: bool = False, width: Any = None, height: Any = None) -> Dict[str, Any]:
+def _open_tab(url: str, *, private: bool = False, mobile: bool = False, show: bool = False, width: Any = None, height: Any = None, wait: Optional[bool] = None, seconds: Any = None) -> Dict[str, Any]:
     req: Dict[str, Any] = {"do": "a.open", "url": url, "show": bool(show), **({"mobile": True} if mobile else {}), **({"private": True} if private else {})}
-    if width and height:
-        req["width"], req["height"] = _num(width, "width", minimum=1.0), _num(height, "height", minimum=1.0)
-    a = ask(req)
+    if width is not None: req["width"] = _num(width, "width", minimum=1.0)
+    if height is not None: req["height"] = _num(height, "height", minimum=1.0)
+    if wait is not None: req["wait"] = bool(wait)
+    secs = _num(seconds, "seconds", minimum=0.0) if seconds is not None else None
+    if secs is not None: req["seconds"] = secs
+    a = ask(req, timeout=max(35.0, secs + PATIENCE) if secs is not None else (30 + PATIENCE))
     if private and a.get("id") and not a.get("shy"):
         if not any(t.get("id") == a["id"] and t.get("shy") for t in ask({"do": "a.tabs"}).get("tabs", [])):
             _close_quietly(a["id"])
@@ -712,14 +768,13 @@ def _open_tab(url: str, *, private: bool = False, mobile: bool = False, show: bo
 
 
 def _browse_one(url: str, args: Dict[str, Any], *, mode: str, keep_open: bool, default_vp: bool, default_spill: int, rid: Any = None) -> Tuple[List[Dict[str, Any]], Optional[str]]:
-    if rid is not None:
-        _ctx.req_id = rid
-    tid: Optional[str] = None
+    prev_rid, tid = getattr(_ctx, "req_id", None), None
+    if rid is not None: _ctx.req_id = rid
     try:
         tid = _open_tab(url, private=bool(args.get("private")), mobile=bool(args.get("mobile"))).get("id")
-        if not tid:
-            raise Refused("a.open did not return a tab id")
-        if isinstance(args.get("wait"), dict):
+        if not tid: raise Refused("a.open did not return a tab id")
+        if args.get("wait") is not None:
+            if not isinstance(args["wait"], dict): raise Refused("wait must be an object")
             w = args["wait"]
             secs = _num(w.get("seconds", 10), "seconds", minimum=0.0)
             ask({"do": "a.wait", "id": tid, "seconds": secs, **{k: w[k] for k in ("selector", "text", "url") if w.get(k)}, **{k: True for k in ("idle", "gone") if w.get(k)}}, timeout=secs + 5 + PATIENCE)
@@ -729,26 +784,20 @@ def _browse_one(url: str, args: Dict[str, Any], *, mode: str, keep_open: bool, d
             blocks = _get_page_text(args, tab_id=tid, force_mode="reader" if mode == "reader" else "full", default_spill=default_spill)
         elif mode == "js":
             code = args.get("js") or args.get("code")
-            if not code:
-                raise Refused("browse(mode='js') requires 'js'")
-            cap = int(_pick(args, "max_chars", "maxChars", default=default_spill))
-            res = said("a.js", ask({"do": "a.js", "id": tid, "code": str(code)}))
+            if not isinstance(code, str) or not code.strip(): raise Refused("browse(mode='js') requires 'js'")
+            cap = _int(_pick(args, "max_chars", "maxChars", default=default_spill), "max_chars", minimum=0)
+            res = said("a.js", ask({"do": "a.js", "id": tid, "code": code}))
             blocks = [text(_spill(res, cap) if cap else res)]
-        elif mode == "audit":
-            blocks = [text(_audit(args, tab_id=tid, default_spill=default_spill))]
-        elif mode in ("shot", "capture"):
-            blocks = _shot(args, tab_id=tid, capture=(mode == "capture"), action=mode, default_inline=True, default_spill=default_spill)
-        else:
-            raise Refused(f"browse: unknown mode “{mode}”")
+        elif mode == "audit": blocks = [text(_audit(args, tab_id=tid, default_spill=default_spill))]
+        elif mode in ("shot", "capture"): blocks = _shot(args, tab_id=tid, capture=(mode == "capture"), action=mode, default_inline=True, default_spill=default_spill)
+        else: raise Refused(f"browse: unknown mode “{mode}”")
         if keep_open:
-            with _state_lock:
-                current["id"] = tid
-            if blocks and blocks[-1].get("type") == "text":
-                blocks[-1] = text(f"tabId: {tid}\n{blocks[-1]['text']}")
+            with _state_lock: current["id"] = tid
+            if blocks and blocks[-1].get("type") == "text": blocks[-1] = text(f"tabId: {tid}\n{blocks[-1]['text']}")
         return blocks, tid
     finally:
-        if tid and not keep_open:
-            _close_quietly(tid)
+        if tid and not keep_open: _close_quietly(tid)
+        if rid is not None: _ctx.req_id = prev_rid
 
 
 def _browse(args: Dict[str, Any], *, default_vp: bool = False, default_spill: int = DEFAULT_SPILL) -> Tuple[List[Dict[str, Any]], bool]:
@@ -756,107 +805,130 @@ def _browse(args: Dict[str, Any], *, default_vp: bool = False, default_spill: in
     mode = str(args.get("mode") or ("js" if args.get("js") else "read")).strip().lower()
     keep_open = bool(_pick(args, "keep_open", "keepOpen", default=False))
     if urls is not None:
-        if not isinstance(urls, list) or not 1 <= len(urls) <= 12:
+        if not isinstance(urls, list) or not 1 <= len(urls) <= 12 or not all(isinstance(u, str) and u.strip() for u in urls):
             raise Refused("urls must be a list of 1 to 12 URLs")
         rid = getattr(_ctx, "req_id", None)
+        workers = _int(args["workers"], "workers", minimum=1) if args.get("workers") is not None else 6
 
         def _one(u: str) -> Tuple[str, str, Optional[str], bool]:
             try:
-                blks, tid = _browse_one(str(u), args, mode=mode, keep_open=keep_open, default_vp=default_vp, default_spill=0, rid=rid)
-                return str(u), "\n".join(b["text"] for b in blks if b.get("type") == "text"), tid, True
+                blks, tid = _browse_one(u, args, mode=mode, keep_open=keep_open, default_vp=default_vp, default_spill=0, rid=rid)
+                return u, "\n".join(b["text"] for b in blks if b.get("type") == "text"), tid, True
             except Exception as exc:
-                return str(u), f"Error: {exc}", None, False
+                return u, f"Error: {exc}", None, False
 
-        with ThreadPoolExecutor(max_workers=max(1, min(12, int(args.get("workers") or 6), len(urls)))) as ex:
+        with ThreadPoolExecutor(max_workers=max(1, min(12, workers, len(urls)))) as ex:
             results = list(ex.map(_one, urls))
+        if _is_cancelled(rid):
+            raise Refused("request cancelled")
         sections = [f"=== [{i}/{len(results)}] {u}{(f' (tabId: {tid})' if keep_open and tid else '')} ===\n{txt}" for i, (u, txt, tid, _) in enumerate(results, 1)]
-        cap = int(_pick(args, "max_chars", "maxChars", default=default_spill))
+        cap = _int(_pick(args, "max_chars", "maxChars", default=default_spill), "max_chars", minimum=0)
         joined = "\n\n".join(sections)
         return [text(_spill(joined, cap) if cap else joined)], not any(r[3] for r in results)
-    if not url:
+    if not isinstance(url, str) or not url.strip():
         raise Refused("browse requires 'url' or 'urls'")
-    return _browse_one(str(url), args, mode=mode, keep_open=keep_open, default_vp=default_vp, default_spill=default_spill)[0], False
+    return _browse_one(url, args, mode=mode, keep_open=keep_open, default_vp=default_vp, default_spill=default_spill)[0], False
 
 
 def _run_batch(
-    raw_steps: Sequence[Dict[str, Any]], *, tab_id: Optional[str] = None, stop_on_error: bool = True,
+    raw_steps: Any, *, tab_id: Optional[str] = None, stop_on_error: bool = True,
     auto_close: Optional[bool] = None, observe: Optional[str] = None, output: str = "compact",
     settle: Optional[bool] = None, max_chars: int = DEFAULT_SPILL, opened_hint: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], bool]:
-    if not isinstance(raw_steps, list) or not raw_steps:
-        raise Refused("steps must be a non-empty list")
-    if output not in ("compact", "last", "all"):
-        raise Refused(f"invalid output mode “{output}”")
-    steps, tid = [_step(s, default_settle=settle) for s in raw_steps], (tab_id if tab_id is not None else tab_of({}))
+    if not isinstance(raw_steps, list) or not raw_steps: raise Refused("steps must be a non-empty list")
+    if output not in ("compact", "last", "all", "errors"): raise Refused(f"invalid output mode “{output}”")
     obs = (observe or "none").strip().lower()
+    if obs not in _OBS: raise Refused(f"invalid observe mode “{obs}”")
+    steps, tid = [_step(s, default_settle=settle) for s in raw_steps], (tab_id if tab_id is not None else tab_of({}))
     wire_obs = "read" if obs == "diff" else (obs if obs in ("read", "viewport", "text", "reader", "shot", "capture") else None)
-    req = {"do": "a.batch", "steps": steps, "keepGoing": not stop_on_error, **({"id": tid} if tid else {}), **({"autoClose": True} if auto_close else {}), **({"observe": wire_obs} if wire_obs else {})}
-    a = ask(req, timeout=170 + PATIENCE, check_ok=False)
+    defer_close = bool(auto_close) and obs in ("audit", "all")
+    req = {"do": "a.batch", "steps": steps, "keepGoing": not stop_on_error, **({"id": tid} if tid else {}), **({"autoClose": True} if (auto_close and not defer_close) else {}), **({"observe": wire_obs} if wire_obs else {})}
+    a = ask(req, timeout=180 + PATIENCE, check_ok=False)
     if "steps" not in a and "results" not in a and (a.get("ok") is False or "error" in a):
         raise Refused(str(a.get("error") or "batch failed"))
     step_res = a.get("steps") if isinstance(a.get("steps"), list) else (a.get("results") or [])
-    final_tab, opened_id, closed, imgs = a.get("tab") or opened_hint or tid, opened_hint, bool(auto_close), []
+    cur_tab, opened_id, batch_opened, closed_tabs, imgs, any_err = tid, opened_hint, [], set(), [], False
 
     def _collect_img(d: Dict[str, Any]) -> None:
         b64, mime = _extract_image(d)
-        if b64:
-            keep_shot(d)
-            imgs.append({"type": "image", "data": b64, "mimeType": mime})
+        if b64: keep_shot(d); imgs.append({"type": "image", "data": b64, "mimeType": mime})
 
     for s, r in zip(steps, step_res):
         if not isinstance(r, dict): continue
-        ok_step = "error" not in r and r.get("ok") is not False
-        if s["do"] == "a.open" and ok_step:
-            opened_id = final_tab = r.get("id") or a.get("tab") or opened_id or final_tab
-            if opened_id and not auto_close:
-                with _state_lock: current["id"] = opened_id
-        elif s["do"] == "a.close" and ok_step:
-            closed = True
-            _snapshots.invalidate(r.get("closed") or final_tab)
-        if s["do"] in ("a.shot", "a.capture") and ok_step:
-            _collect_img(r)
-
-    obs_data, obs_txt = a.get("observation"), ""
-    if isinstance(obs_data, dict):
-        if obs in ("shot", "capture"):
-            _collect_img(obs_data)
-            obs_txt = plain("a.capture" if obs == "capture" else "a.shot", obs_data)
-        elif obs == "diff" and "page" in obs_data:
-            obs_txt = _snapshots.diff(str(final_tab or "__front__"), str(obs_data.get("url") or ""), str(obs_data["page"]))
-        elif "page" in obs_data:
-            _snapshots.seed(str(final_tab or "__front__"), str(obs_data.get("url") or ""), str(obs_data["page"]), vp=(obs == "viewport"))
-            obs_txt = str(obs_data["page"])
+        is_skip = bool(r.get("skipped") or "skippedError" in r)
+        if not is_skip and (r.get("ok") is False or "error" in r): any_err = True; continue
+        if is_skip: continue
+        if s["do"] == "a.open":
+            nid = r.get("id") or r.get("tab")
+            if nid: cur_tab = opened_id = str(nid); batch_opened.append(cur_tab)
         else:
-            obs_txt = plain("a.text", obs_data) if "text" in obs_data else json.dumps(obs_data, ensure_ascii=False)
-    elif obs == "audit" and final_tab and not closed:
-        obs_txt = _audit({}, tab_id=final_tab, default_spill=0)
+            popups = r.get("opened")
+            if isinstance(popups, list) and popups: cur_tab = opened_id = str(popups[0]); batch_opened.extend(str(p) for p in popups if p)
+            elif r.get("tab") or r.get("id"): cur_tab = str(r.get("tab") or r.get("id"))
+        if s["do"] == "a.close":
+            cid = str(r.get("closed") or cur_tab or "")
+            if cid:
+                closed_tabs.add(cid); batch_opened = [b for b in batch_opened if b != cid]; _snapshots.invalidate(cid)
+                if cur_tab == cid: cur_tab = None
+                if opened_id == cid: opened_id = None
+        if s["do"] == "a.read" and "page" in r:
+            _snapshots.seed(str(r.get("tab") or cur_tab or "__front__"), str(r.get("url") or ""), str(r["page"]), filt=str(s.get("filter") or "interactive"), sel=str(s.get("selector") or ""), vp=bool(s.get("viewportOnly")))
+        if s["do"] in ("a.shot", "a.capture"): _collect_img(r)
 
-    stopped = a.get("stopped")
+    final_tab, stopped = (str(a["tab"]) if a.get("tab") else cur_tab), a.get("stopped")
     has_stopped = "stopped" in a and stopped is not None and stopped is not False
+    obs_data, obs_txt = a.get("observation"), ""
+    try:
+        if isinstance(obs_data, dict):
+            if obs in ("shot", "capture"): _collect_img(obs_data); obs_txt = plain("a.capture" if obs == "capture" else "a.shot", obs_data)
+            elif obs == "diff" and "page" in obs_data: obs_txt = _snapshots.diff(str(obs_data.get("tab") or final_tab or "__front__"), str(obs_data.get("url") or ""), str(obs_data["page"]))
+            elif "page" in obs_data:
+                _snapshots.seed(str(obs_data.get("tab") or final_tab or "__front__"), str(obs_data.get("url") or ""), str(obs_data["page"]), vp=(obs == "viewport"))
+                obs_txt = str(obs_data["page"])
+            else: obs_txt = plain("a.text", obs_data) if "text" in obs_data else json.dumps(obs_data, ensure_ascii=False)
+        elif not has_stopped and final_tab not in closed_tabs and not (closed_tabs and final_tab is None):
+            if obs == "audit": obs_txt = _audit({}, tab_id=final_tab, default_spill=0)
+            elif obs == "all": obs_txt = _read_page({"filter": "all"}, tab_id=final_tab, default_spill=0)[0]["text"]
+    finally:
+        for bt in batch_opened:
+            if defer_close: _close_quietly(bt)
+            elif auto_close:
+                _snapshots.invalidate(bt)
+                with _state_lock:
+                    if current["id"] == bt: current["id"] = None
+            if defer_close or auto_close: closed_tabs.add(bt)
+
+    if opened_id and opened_id not in closed_tabs and not auto_close:
+        with _state_lock: current["id"] = opened_id
+    elif closed_tabs:
+        with _state_lock:
+            if current["id"] in closed_tabs: current["id"] = None
+
     if isinstance(stopped, dict):
         idx = stopped.get("step", stopped.get("index"))
         stop_line = f"stopped at step {int(idx) + 1}: {stopped.get('error', '')}" if idx is not None else f"stopped: {stopped.get('error', '')}"
-    else:
-        stop_line = f"stopped at step {int(stopped) + 1}" if has_stopped else ""
+    else: stop_line = f"stopped at step {int(stopped) + 1}" if has_stopped else ""
 
-    lines: List[str] = []
+    lines: List[str] = [f"[tabId: {opened_id}]"] if (opened_id and opened_id not in closed_tabs and not auto_close) else []
     if output == "last":
-        if opened_id and not closed: lines.append(f"tabId: {opened_id}")
         if obs_txt: lines.append(obs_txt)
         elif step_res and isinstance(step_res[-1], dict):
             ls, lr = steps[len(step_res) - 1], step_res[-1]
-            lines.append(f"error: {lr.get('error', 'failed')}" if (lr.get("ok") is False or "error" in lr) else said(ls["do"], lr))
+            if lr.get("skipped") or "skippedError" in lr: lines.append(f"{len(step_res)}. {ls['do'][2:]}: skipped ({lr.get('skippedError') or lr.get('error') or 'optional'})")
+            elif lr.get("ok") is False or "error" in lr: lines.append(f"error: {lr.get('error', 'failed')}")
+            else: lines.append(said(ls["do"], lr, step=ls))
     else:
         for n, (s, r) in enumerate(zip(steps, step_res), 1):
             rd, v = (r if isinstance(r, dict) else {"value": r}), s["do"][2:]
-            if rd.get("skipped"): lines.append(f"{n}. {v}: skipped (optional)")
+            if rd.get("skipped") or "skippedError" in rd: lines.append(f"{n}. {v}: skipped ({rd.get('skippedError') or rd.get('error') or 'optional'})")
             elif rd.get("ok") is False or "error" in rd: lines.append(f"{n}. {v}: error: {rd.get('error', 'failed')}")
+            elif output == "errors": continue
             elif output == "compact" and s["do"] in _SETTLE_VERBS | {"a.wait", "a.sleep", "a.hover", "a.scroll", "a.focus"}: lines.append(f"{n}. {v}: ok")
-            else: lines.append(f"{n}. {v}: {said(s['do'], rd)}")
+            else: lines.append(f"{n}. {v}: {said(s['do'], rd, step=s)}")
         if obs_txt: lines.append(obs_txt)
     if stop_line: lines.append(stop_line)
     out_str = "\n".join(ln for ln in lines if ln) or "ok"
-    return [*imgs, text(_spill(out_str, max_chars) if max_chars else out_str)], bool(has_stopped and stop_on_error)
+    return [*imgs, text(_spill(out_str, max_chars) if max_chars else out_str)], bool(has_stopped or any_err)
 
 
 def _tabs_context() -> List[Dict[str, Any]]:
@@ -878,27 +950,33 @@ def call_with_status(name: str, args: Dict[str, Any]) -> Tuple[List[Dict[str, An
         if not isinstance(raw_steps, list) or not raw_steps:
             raise Refused("web_run requires a non-empty 'steps' list")
         url = args.get("url")
+        if url is not None and (not isinstance(url, str) or not url.strip()):
+            raise Refused("web_run 'url' must be a non-empty string")
         auto_close = bool(url) if args.get("auto_close") is None else bool(args["auto_close"])
         stop = True if args.get("stop_on_error") is None else bool(args["stop_on_error"])
-        opened_tid = _open_tab(str(url), private=bool(args.get("private")), mobile=bool(args.get("mobile"))).get("id") if url else None
-        if url and not opened_tid:
-            raise Refused("a.open did not return a tab id")
-        target_tid = opened_tid if url else tab_of(args)
+        observe = args.get("observe")
+        if observe is None and isinstance(raw_steps[-1], dict):
+            lv = str(raw_steps[-1].get("do") or raw_steps[-1].get("cmd") or "").strip().lower()
+            lv = lv[2:] if lv.startswith("a.") else lv
+            if lv and lv not in _READ_LAST:
+                observe = "diff"
+        opened_tid = _open_tab(url, private=bool(args.get("private")), mobile=bool(args.get("mobile"))).get("id") if url else None
+        if url and not opened_tid: raise Refused("a.open did not return a tab id")
+        target_tid, ok_ret = (opened_tid if url else tab_of(args)), False
         try:
-            blks, err = _run_batch(
-                raw_steps, tab_id=target_tid, stop_on_error=stop, auto_close=False, observe=args.get("observe"),
+            res = _run_batch(
+                raw_steps, tab_id=target_tid, stop_on_error=stop, auto_close=bool(auto_close), observe=observe,
                 output=str(args.get("output") or "compact"), settle=None if args.get("settle") is None else bool(args["settle"]),
-                max_chars=int(_pick(args, "max_chars", "maxChars", default=DEFAULT_SPILL)),
+                max_chars=_int(_pick(args, "max_chars", "maxChars", default=DEFAULT_SPILL), "max_chars", minimum=0),
                 opened_hint=opened_tid if (opened_tid and not auto_close) else None,
             )
-            if opened_tid and not auto_close:
-                with _state_lock: current["id"] = opened_tid
-            return blks, err
+            ok_ret = True
+            return res
         finally:
-            if auto_close and (opened_tid or target_tid): _close_quietly(opened_tid or target_tid)
+            if opened_tid and (auto_close or not ok_ret): _close_quietly(opened_tid)
     if name == "web_inspect":
         what = str(args.get("what") or args.get("mode") or "page").strip().lower()
-        cap = int(_pick(args, "max_chars", "maxChars", default=DEFAULT_SPILL))
+        cap = _int(_pick(args, "max_chars", "maxChars", default=DEFAULT_SPILL), "max_chars", minimum=0)
         inspect_map = {
             "tabs": lambda: (_tabs_context(), False),
             "page": lambda: (_read_page(args, force_diff=False, default_spill=cap), False),
@@ -915,15 +993,15 @@ def call_with_status(name: str, args: Dict[str, Any]) -> Tuple[List[Dict[str, An
         if what in inspect_map: return inspect_map[what]()
         raise Refused(f"web_inspect: unknown what “{what}”")
     if name == "web_eval":
-        code = args.get("code")
-        if not isinstance(code, str) or not code.strip(): raise Refused("web_eval requires non-empty 'code'")
-        cap = int(_pick(args, "max_chars", "maxChars", default=DEFAULT_SPILL))
-        if args.get("url"):
+        code = _req_str(args, "code", "web_eval")
+        cap = _int(_pick(args, "max_chars", "maxChars", default=DEFAULT_SPILL), "max_chars", minimum=0)
+        if args.get("url") is not None:
+            url = _req_str(args, "url", "web_eval")
             ac = True if args.get("auto_close") is None else bool(args["auto_close"])
-            return _browse_one(str(args["url"]), args, mode="js", keep_open=not ac, default_vp=False, default_spill=cap)[0], False
+            return _browse_one(url, args, mode="js", keep_open=not ac, default_vp=False, default_spill=cap)[0], False
         return [text(_spill(said("a.js", ask(with_tab({"do": "a.js", "code": code}, args))), cap))], False
     if name == "web_tab":
-        act = str(args.get("action") or "").strip().lower()
+        act = _req_str(args, "action", "web_tab").strip().lower()
         direct = {"list": "tabs_context", "open": "tabs_create", "close": "tabs_close", "show": "tab_show", "resize": "resize_page"}
         if act in direct: return call_with_status(direct[act], args)
         if act == "dialog": return call_with_status("handle_dialog", {k: v for k, v in args.items() if k in ("tabId", "accept", "text")})
@@ -935,8 +1013,12 @@ def call_with_status(name: str, args: Dict[str, Any]) -> Tuple[List[Dict[str, An
     if name == "browse": return _browse(args, default_vp=False, default_spill=DEFAULT_SPILL)
     if name == "tabs_context": return _tabs_context(), False
     if name == "tabs_create":
-        if not args.get("url"): raise Refused("tabs_create requires 'url'")
-        a = _open_tab(str(args["url"]), private=bool(args.get("private")), mobile=bool(args.get("mobile")), show=bool(args.get("show")), width=args.get("width"), height=args.get("height"))
+        url = _req_str(args, "url", "tabs_create")
+        a = _open_tab(
+            url, private=bool(args.get("private")), mobile=bool(args.get("mobile")), show=bool(args.get("show")),
+            width=args.get("width"), height=args.get("height"),
+            wait=None if args.get("wait") is None else bool(args["wait"]), seconds=args.get("seconds"),
+        )
         if a.get("id"):
             with _state_lock: current["id"] = a["id"]
         return [text(said("a.open", a))], False
@@ -949,24 +1031,29 @@ def call_with_status(name: str, args: Dict[str, Any]) -> Tuple[List[Dict[str, An
             if current["id"] == tab: current["id"] = None
         return [text(f"closed {a.get('closed', tab)}")], False
     if name == "resize_page":
-        req = with_tab({"do": "a.resize", "width": _num(args["width"], "width", minimum=1.0), "height": _num(args["height"], "height", minimum=1.0), **({"mobile": bool(args["mobile"])} if args.get("mobile") is not None else {})}, args)
+        req = with_tab({"do": "a.resize", "width": _num(args.get("width"), "width", minimum=1.0), "height": _num(args.get("height"), "height", minimum=1.0), **({"mobile": bool(args["mobile"])} if args.get("mobile") is not None else {})}, args)
         a = ask(req)
         words = f"{a['width']}×{a['height']}" + (" as a phone" if a.get("mobile") else "") + (", reloaded with that user agent" if a.get("reloaded") else "")
         if a.get("page") and a["page"] != [a["width"], a["height"]]: words += f"; the page itself says {a['page'][0]}×{a['page'][1]}"
         return [text(words + (" — in the user's window, shown at that size" if a.get("front") else ""))], False
     if name == "tab_show": return [text(f"in front: {tab_line(ask(with_tab({'do': 'a.show'}, args)))}")], False
     if name == "navigate":
-        url, wait_flag = str(args["url"]), True if args.get("wait") is None else bool(args["wait"])
+        url, wait_flag = _req_str(args, "url", "navigate"), True if args.get("wait") is None else bool(args["wait"])
+        secs = _num(args["seconds"], "seconds", minimum=0.0) if args.get("seconds") is not None else None
+        timeout = max(35.0, secs + PATIENCE) if secs is not None else (30 + PATIENCE)
         if not args.get("tabId") and not tab_of({}) and url not in _NAV_GO:
-            a = ask({"do": "a.open", "url": url, **({"wait": False} if not wait_flag else {})})
+            a = ask({"do": "a.open", "url": url, **({"wait": False} if not wait_flag else {}), **({"seconds": secs} if secs is not None else {})}, timeout=timeout)
         else:
-            a = ask(with_tab({"do": "a.navigate", "url": url, "wait": wait_flag, **({"go": url} if url in _NAV_GO else {}), **({"seconds": _num(args["seconds"], "seconds", minimum=0.0)} if args.get("seconds") is not None else {})}, args))
+            a = ask(with_tab({"do": "a.navigate", "url": url, "wait": wait_flag, **({"go": url} if url in _NAV_GO else {}), **({"seconds": secs} if secs is not None else {})}, args), timeout=timeout)
         if a.get("id"):
             with _state_lock: current["id"] = a["id"]
         frame(args, "navigate " + url)
         return [text(said("a.navigate", a))], False
     if name == "read_page": return _read_page(args, default_vp=False, default_spill=DEFAULT_SPILL), False
-    if name == "find": return [text(said("a.find", ask(with_tab({"do": "a.find", "query": str(args["query"]), **({"max": int(args["max"])} if args.get("max") else {})}, args))))], False
+    if name == "find":
+        q = _req_str(args, "query", "find")
+        req = with_tab({"do": "a.find", "query": q, **({"max": _int(args["max"], "max", minimum=1)} if args.get("max") is not None else {})}, args)
+        return [text(said("a.find", ask(req)))], False
     if name == "get_page_text": return _get_page_text(args, default_spill=DEFAULT_SPILL), False
     if name == "form_input":
         if not any(args.get(k) is not None for k in ("ref", "selector", "match")) or "value" not in args:
@@ -977,31 +1064,22 @@ def call_with_status(name: str, args: Dict[str, Any]) -> Tuple[List[Dict[str, An
         req = with_tab({"do": "a.wait", "seconds": secs, **{k: args[k] for k in ("selector", "text", "url") if args.get(k)}, **{k: True for k in ("idle", "gone") if args.get(k)}}, args)
         return [text(said("a.wait", ask(req, timeout=secs + 5 + PATIENCE)))], False
     if name == "javascript_tool":
-        if not isinstance(args.get("code"), str): raise Refused("javascript_tool requires 'code'")
-        return [text(_spill(said("a.js", ask(with_tab({"do": "a.js", "code": args["code"]}, args))), int(_pick(args, "max_chars", "maxChars", default=DEFAULT_SPILL))))], False
+        code = _req_str(args, "code", "javascript_tool")
+        cap = _int(_pick(args, "max_chars", "maxChars", default=DEFAULT_SPILL), "max_chars", minimum=0)
+        res = said("a.js", ask(with_tab({"do": "a.js", "code": code}, args)))
+        return [text(_spill(res, cap) if cap else res)], False
     if name == "read_console_messages": return [text(_read_console(args, default_spill=DEFAULT_SPILL)[0])], False
     if name == "read_network_requests": return [text(_read_network(args, default_spill=DEFAULT_SPILL)[0])], False
     if name in ("upload_file", "upload_image"):
         if name == "upload_file":
             if not any(args.get(k) is not None for k in ("ref", "selector", "match")):
                 raise Refused("upload_file requires 'ref', 'selector', or 'match'")
-            files, total = [], 0
-            for p in args["paths"]:
-                fp = os.path.expanduser(str(p))
-                with open(fp, "rb") as f:
-                    data = f.read()
-                total += len(data)
-                if total > 24_000_000:
-                    raise Refused("more than 24 MB — upload fewer or smaller files")
-                files.append({"name": os.path.basename(fp), "type": mimetypes.guess_type(fp)[0] or "", "data": base64.b64encode(data).decode()})
-            unit = "file(s)"
+            files, unit = _encode_files(args.get("paths")), "file(s)"
         else:
-            img_id = str(args.get("imageId") or "")
-            with _state_lock:
-                data_b64 = shots.get(img_id)
-            if not data_b64:
-                raise Refused(f"no screenshot {img_id} — take one with computer screenshot first")
-            files, unit = [{"name": os.path.basename(args.get("filename") or "screenshot.jpg"), "type": "image/jpeg", "data": data_b64}], "image"
+            img_id = _req_str(args, "imageId", "upload_image")
+            with _state_lock: data_b64 = shots.get(img_id)
+            if not data_b64: raise Refused(f"no screenshot {img_id} — take one with computer screenshot first")
+            files, unit = [{"name": os.path.basename(str(args.get("filename") or "screenshot.jpg")), "type": "image/jpeg", "data": data_b64}], "image"
         req = _apply_target(with_tab({"do": "a.upload", "files": files}, args), args)
         if not any(k in req for k in ("ref", "selector", "match", "x", "norm")):
             raise Refused(f"{name} needs ref, selector, match, coordinate, or norm")
@@ -1014,7 +1092,7 @@ def call_with_status(name: str, args: Dict[str, Any]) -> Tuple[List[Dict[str, An
         a = ask(with_tab({"do": "a.dialogs"}, args))
         return [text("\n".join(f"{d.get('kind')}: {d.get('message')} — {'accepted' if d.get('accepted') else 'refused'}" for d in a.get("dialogs", [])) or "nothing was asked")], False
     if name == "gif_creator":
-        act = args.get("action")
+        act = _req_str(args, "action", "gif_creator")
         if act in ("start_recording", "stop_recording", "clear"):
             with _state_lock:
                 if act == "stop_recording":
@@ -1024,15 +1102,14 @@ def call_with_status(name: str, args: Dict[str, Any]) -> Tuple[List[Dict[str, An
             return [text("recording — take a screenshot now for the first frame" if act == "start_recording" else "frames discarded")], False
         if act != "export":
             raise Refused(f"unknown action {act}")
-        with _state_lock:
-            frames = list(recording["frames"])
-        if not frames:
-            raise Refused("no frames — start_recording, act, then export")
-        a = ask({"do": "a.gif", "frames": frames, "options": args.get("options") or {}, "name": args.get("filename") or ""}, timeout=120)
-        if args.get("coordinate"):
+        with _state_lock: frames = list(recording["frames"])
+        if not frames: raise Refused("no frames — start_recording, act, then export")
+        opts = args.get("options")
+        if opts is not None and not isinstance(opts, dict): raise Refused("options must be an object")
+        a = ask({"do": "a.gif", "frames": frames, "options": opts or {}, "name": str(args.get("filename") or "")}, timeout=120)
+        if args.get("coordinate") is not None:
             x, y = _xy(args["coordinate"], "coordinate")
-            with open(a["path"], "rb") as f:
-                gif = base64.b64encode(f.read()).decode()
+            with open(a["path"], "rb") as f: gif = base64.b64encode(f.read()).decode()
             ask(with_tab({"do": "a.upload", "x": x, "y": y, "files": [{"name": os.path.basename(a["path"]), "type": "image/gif", "data": gif}]}, args))
             return [text(f"{a['frames']} frames, {a['bytes'] // 1024} KB, dropped on the page — also at {a['path']}")], False
         return [text(f"{a['frames']} frames, {a['bytes'] // 1024} KB: {a['path']}")], False
@@ -1041,30 +1118,26 @@ def call_with_status(name: str, args: Dict[str, Any]) -> Tuple[List[Dict[str, An
         stop = (not bool(args["keepGoing"])) if (stop_opt is None and "keepGoing" in args) else (True if stop_opt is None else bool(stop_opt))
         ac = _pick(args, "auto_close", "autoClose")
         return _run_batch(
-            args["steps"], tab_id=tab_of(args), stop_on_error=stop, auto_close=bool(ac) if ac is not None else None,
+            args.get("steps"), tab_id=tab_of(args), stop_on_error=stop, auto_close=bool(ac) if ac is not None else None,
             observe=args.get("observe"), output=str(args.get("output") or "compact"),
             settle=None if args.get("settle") is None else bool(args["settle"]),
-            max_chars=int(_pick(args, "max_chars", "maxChars", default=DEFAULT_SPILL)),
+            max_chars=_int(_pick(args, "max_chars", "maxChars", default=DEFAULT_SPILL), "max_chars", minimum=0),
         )
     if name == "computer":
-        act = args["action"]
+        act = _req_str(args, "action", "computer")
         if act in ("screenshot", "zoom", "capture"):
             return _shot(args, capture=(act == "capture"), action=act, default_inline=True, default_spill=DEFAULT_SPILL), False
         if act == "wait":
             dur = min(30.0, _num(args.get("duration", 1), "duration", minimum=0.0))
             rid = getattr(_ctx, "req_id", None)
-            with _inflight_lock:
-                ev = _cancel_events.get(rid) if rid is not None else None
-            if ev is not None and ev.wait(dur):
-                raise Refused("request cancelled")
-            if ev is None:
-                time.sleep(dur)
+            with _inflight_lock: ev = _cancel_events.get(rid) if rid is not None else None
+            if ev is not None and ev.wait(dur): raise Refused("request cancelled")
+            if ev is None: time.sleep(dur)
             return [text("waited")], False
         req = _apply_target(with_tab({}, args), args)
         if act == "left_click_drag":
             req.update(do="a.drag", **({"toRef": args["to_ref"]} if args.get("to_ref") else {}), **({"toNorm": list(_xy(args["to_norm"], "to_norm"))} if args.get("to_norm") is not None else {}))
-            if args.get("to_coordinate") is not None:
-                req["toX"], req["toY"] = _xy(args["to_coordinate"], "to_coordinate")
+            if args.get("to_coordinate") is not None: req["toX"], req["toY"] = _xy(args["to_coordinate"], "to_coordinate")
             a = ask(req)
             s_pt, e_pt = spot(args, a), list(_xy(args["to_coordinate"], "to_coordinate")) if args.get("to_coordinate") is not None else None
             frame(args, "drag", drag=(s_pt + e_pt) if s_pt and e_pt else None)
@@ -1082,7 +1155,7 @@ def call_with_status(name: str, args: Dict[str, Any]) -> Tuple[List[Dict[str, An
             return [text(said("a.type", a))], False
         if act == "key":
             chords = str((args.get("keys") if isinstance(args.get("keys"), str) else None) or args.get("key") or args.get("text") or "")
-            a = ask(dict(req, do="a.key", keys=chords, **({"repeat": int(args["repeat"])} if args.get("repeat") else {})))
+            a = ask(dict(req, do="a.key", keys=chords, **({"repeat": _int(args["repeat"], "repeat", minimum=1)} if args.get("repeat") is not None else {})))
             frame(args, "key " + chords)
             return [text(said("a.key", a))], False
         if act in ("scroll", "scroll_to"):
@@ -1137,7 +1210,8 @@ def handle_request(message: Any) -> Optional[Dict[str, Any]]:
             try:
                 if _is_cancelled(mid):
                     raise Refused("request cancelled")
-                blocks, is_err = call_with_status(str(params.get("name") or ""), params.get("arguments") or {})
+                raw_args = params.get("arguments")
+                blocks, is_err = call_with_status(str(params.get("name") or ""), {} if raw_args is None else raw_args)
                 result = {"content": blocks, **({"isError": True} if is_err else {})}
             except Refused as e:
                 result = {"content": [text(f"Error: {e}")], "isError": True}
