@@ -306,7 +306,19 @@ extension Bench {
             if let size = Agent.size(request) { Agent.sizes[tab.id] = size }
             if request["show"] as? Bool == true, yours { browser.select(tab) } else { house(tab) }
             if request["wait"] as? Bool == false { answer(describe(tab)); return }
-            wait(for: tab, until: Date().addingTimeInterval(request["seconds"] as? Double ?? 20)) { [weak self] out in
+            var finishedOpen = false
+            ticket.onCancel { [weak self, weak browser, weak tab] in
+                guard !finishedOpen, let self, let browser, let tab, tab.bench else { return }
+                finishedOpen = true
+                browser.close(tab)
+                self.forget(tab)
+            }
+            wait(for: tab, until: Date().addingTimeInterval(max(0, Agent.double(request["seconds"]) ?? 20))) { [weak self] out in
+                guard !finishedOpen, !ticket.cancelled else {
+                    if !finishedOpen, tab.bench { finishedOpen = true; browser.close(tab); self?.forget(tab) }
+                    return
+                }
+                finishedOpen = true
                 answer(self?.decorated(out, tab) ?? out)
             }
 
@@ -520,12 +532,11 @@ extension Bench {
             let observeMode = (request["observe"] as? String)?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
             var defaultId = (request["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             var openedInBatch: [String] = [], results: [[String: Any]] = []
-            var didCloseOpened = false
             func closeOpened() {
-                guard autoClose, !didCloseOpened else { return }
-                didCloseOpened = true
-                for id in openedInBatch { if let tab = agentTab(["id": id], in: browser), tab.bench { browser.close(tab); forget(tab) } }
+                guard autoClose, !openedInBatch.isEmpty else { return }
+                let toClose = openedInBatch
                 openedInBatch.removeAll()
+                for id in toClose { if let tab = agentTab(["id": id], in: browser), tab.bench { browser.close(tab); forget(tab) } }
             }
             if autoClose { ticket.onCancel { closeOpened() } }
             func finish(stopped: Int?) {
