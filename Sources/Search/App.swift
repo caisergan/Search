@@ -772,7 +772,7 @@ struct ContentView: View {
             Image(systemName: "sparkle")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(Palette.muted)
-            Text("Let Claude use Search — “\(level.title)”? It was set outside Settings")
+            Text("Let AI agents use Search — “\(level.title)”? It was set outside Settings")
                 .font(.system(size: 12.5))
                 .foregroundStyle(Palette.ink)
                 .lineLimit(1)

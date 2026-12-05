@@ -1,5 +1,6 @@
 import AppKit
 import AuthenticationServices
+import Combine
 import SwiftUI
 import WebKit
 
@@ -21,7 +22,7 @@ import WebKit
 // a snapshot of nothing.
 
 @MainActor
-final class Bench {
+final class Bench: ObservableObject {
     static let shared = Bench()
     private var awake: NSObjectProtocol?
 
@@ -37,10 +38,11 @@ final class Bench {
     /// True while something is listening.
     private(set) var running = false
 
-    /// When Claude last asked something, through the MCP server: its
-    /// requests say so (see mcp/search_mcp.py). Settings shows it, as the
-    /// sign that Claude Code is connected (see ClaudeLink).
-    private(set) var heardFromClaude: Date?
+    /// When each AI client (`"claude"`, `"gemini"`, …) last asked something
+    /// over the socket. Settings' own checks say `"settings"` and are ignored.
+    @Published private(set) var heardFrom: [String: Date] = [:]
+    var heardFromClaude: Date? { heardFrom["claude"] }
+    var heardFromGemini: Date? { heardFrom["gemini"] }
 
     /// The key code of a letter on a US keyboard, which is what WebKit reads
     /// alongside the characters; anything else goes as the space bar's.
@@ -168,7 +170,7 @@ final class Bench {
         let bound = withUnsafePointer(to: &address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, size) }
         }
-        guard bound == 0, chmod(path, 0o600) == 0, listen(fd, 8) == 0 else {
+        guard bound == 0, chmod(path, 0o600) == 0, listen(fd, 64) == 0 else {
             close(fd)
             unlink(path)
             return
@@ -206,27 +208,32 @@ final class Bench {
 
     private func accept() {
         guard listener >= 0 else { return }
-        let fd = Darwin.accept(listener, nil, nil)
-        guard fd >= 0 else { return }
-        // Only this user. The file mode already says so; this says it again,
-        // for the day the folder's permissions are not what they were.
-        var uid = uid_t(0)
-        var gid = gid_t(0)
-        guard getpeereid(fd, &uid, &gid) == 0, uid == getuid() else {
-            close(fd)
-            return
+        for _ in 0..<64 {
+            let fd = Darwin.accept(listener, nil, nil)
+            guard fd >= 0 else { break }
+            // Only this user. The file mode already says so; this says it again,
+            // for the day the folder's permissions are not what they were.
+            var uid = uid_t(0)
+            var gid = gid_t(0)
+            guard getpeereid(fd, &uid, &gid) == 0, uid == getuid() else {
+                close(fd)
+                continue
+            }
+            // An answer written to a script that has gone fails, and that is all:
+            // left to SIGPIPE, it ended the whole browser — a script that stopped
+            // waiting before its batch was done took every tab with it.
+            var one: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            var bufSize = Int32(262_144)
+            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
+            let client = Client(fd: fd) { [weak self] request, ticket, answer in
+                self?.handle(request, ticket, answer)
+            } gone: { [weak self] fd in
+                self?.clients[fd] = nil
+            }
+            clients[fd] = client
         }
-        // An answer written to a script that has gone fails, and that is all:
-        // left to SIGPIPE, it ended the whole browser — a script that stopped
-        // waiting before its batch was done took every tab with it.
-        var one: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        let client = Client(fd: fd) { [weak self] request, ticket, answer in
-            self?.handle(request, ticket, answer)
-        } gone: { [weak self] fd in
-            self?.clients[fd] = nil
-        }
-        clients[fd] = client
     }
 
     // MARK: - one connection
@@ -236,8 +243,37 @@ final class Bench {
     /// the next steps of a batch, stops there rather than clicking and typing
     /// for a script that was told it failed and may well try again.
     final class Ticket {
-        private(set) var cancelled = false
-        func cancel() { cancelled = true }
+        private let lock = NSLock()
+        private var _cancelled = false
+        private var cancelHandlers: [@MainActor () -> Void] = []
+
+        var cancelled: Bool {
+            lock.withLock { _cancelled }
+        }
+
+        func onCancel(_ handler: @escaping @MainActor () -> Void) {
+            let fireNow = lock.withLock { () -> Bool in
+                if _cancelled { return true }
+                cancelHandlers.append(handler)
+                return false
+            }
+            guard fireNow else { return }
+            if Thread.isMainThread { MainActor.assumeIsolated { handler() } }
+            else { Task { @MainActor in handler() } }
+        }
+
+        func cancel() {
+            let handlers = lock.withLock { () -> [@MainActor () -> Void] in
+                guard !_cancelled else { return [] }
+                _cancelled = true
+                let list = cancelHandlers
+                cancelHandlers.removeAll()
+                return list
+            }
+            guard !handlers.isEmpty else { return }
+            if Thread.isMainThread { MainActor.assumeIsolated { handlers.forEach { $0() } } }
+            else { Task { @MainActor in handlers.forEach { $0() } } }
+        }
     }
 
     /// Reads until a newline, hands the line up, writes the answer, closes.
@@ -374,16 +410,19 @@ final class Bench {
             ticket.cancel()
             given(reply)
         }
-        let patience = (request["do"] as? String) == "wait" ? (request["seconds"] as? Double ?? 30) + 5
-            : (request["do"] as? String) == "claude-setup" ? 90
-            : Bench.agentPatience(request["do"] as? String ?? "", request) ?? 25
+        let verb = (request["do"] as? String) ?? (request["cmd"] as? String) ?? ""
+        let patience = verb == "wait" ? (request["seconds"] as? Double ?? 30) + 5
+            : verb == "claude-setup" ? 90
+            : Bench.agentPatience(verb, request) ?? 25
         DispatchQueue.main.asyncAfter(deadline: .now() + patience) { answer(["error": "no answer within \(Int(patience)) s"]) }
         guard let browser else {
             answer(["error": "no browser"])
             return
         }
-        let verb = request["do"] as? String ?? ""
-        if request["from"] as? String == "claude" { heardFromClaude = Date() }
+        if let who = (request["from"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !who.isEmpty, who != "settings" {
+            heardFrom[who] = Date()
+        }
 
         switch verb {
         case "tabs":
@@ -2597,18 +2636,18 @@ final class Bench {
     /// page that loads in thirty milliseconds, and for a page that fetches
     /// for longer no surer than this. Without the listener that counts
     /// requests (see Agent.hook), a loaded page counts as quiet.
-    private func settle(_ tab: Tab, until deadline: Date, quiet: Bool = false, _ then: @escaping () -> Void) {
+    private func settle(_ tab: Tab, until deadline: Date, quiet: Bool = false, first: Bool = true, _ then: @escaping () -> Void) {
         guard Date() < deadline, let web = tab.built else { then(); return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { [weak self] in
+        @MainActor func check() {
             web.callAsyncJavaScript(Agent.idle, arguments: [:], in: nil, in: .page) { result in
                 MainActor.assumeIsolated {
-                    let idle = (try? result.get()) as? Bool == true
-                    if idle, quiet { then(); return }
-                    guard let self else { then(); return }
-                    self.settle(tab, until: deadline, quiet: idle, then)
+                    let idle = ((try? result.get()) as? [String: Any])?["idle"] as? Bool == true
+                    if idle, first || quiet { then(); return }
+                    self.settle(tab, until: deadline, quiet: idle, first: false, then)
                 }
             }
         }
+        if first { check() } else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) { check() } }
     }
 
     // MARK: - the room off screen
