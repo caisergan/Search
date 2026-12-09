@@ -65,20 +65,100 @@ final class Browser: NSObject, ObservableObject {
     // MARK: - bookmarks
 
     let bookmarks = Bookmarks()
-    /// The full list, for taking things out.
-    @Published var bookmarking = false
-    /// The dropdown off the button.
-    @Published var bookmarksOpen = false
+    /// The full manager panel (⌥⌘B).
+    @Published var bookmarking = false {
+        didSet { if bookmarking { dismissBookmarkNotice() } }
+    }
+    /// The drill-down popover off the bookmark door.
+    @Published var bookmarksOpen = false {
+        didSet { if bookmarksOpen { dismissBookmarkNotice() } }
+    }
+    /// Incremented when a page is saved, so the bookmark door gives a subtle pulse.
+    @Published var bookmarkPulse = 0
+    /// Optional bookmark to open directly in inline-edit mode when the popover appears.
+    var editingBookmarkID: Bookmark.ID?
+    /// Inner Escape handler installed by BookmarksPanel so Escape cancels an
+    /// active inline edit, folder rename/create, or multi-select before closing.
+    var bookmarkPanelCancel: (() -> Bool)?
 
-    /// ⇧⌘B. The page you are on, at the end of the list.
-    func bookmarkCurrent() {
+    /// The one-beat bottom capsule shown after saving or removing a bookmark.
+    enum BookmarkNotice: Equatable {
+        case saved(Bookmark.ID)
+        case removed(Bookmarks.Removed)
+    }
+
+    @Published var bookmarkNotice: BookmarkNotice?
+    private var bookmarkNoticeTimer: DispatchWorkItem?
+    private var bookmarkNoticeHeld = false
+
+    /// ⇧⌘B, or clicking Save inside the popover. Saves immediately into
+    /// `folderID` (or top level) with no modal interruption; if already saved,
+    /// raises the Saved Capsule so the user can refile, rename or remove it.
+    func bookmarkCurrent(into folderID: Bookmark.ID? = nil, quietly: Bool = false) {
         guard let tab = active, let url = tab.address else { return }
-        guard !bookmarks.contains(url) else {
-            announce("Already a bookmark")
+        if let existing = bookmarks.find(url: url) {
+            if !quietly { showBookmarkNotice(.saved(existing.node.id), duration: 4.8) }
             return
         }
-        bookmarks.add(url, title: tab.title)
-        announce("Bookmarked")
+        guard let made = bookmarks.add(url, title: tab.title, into: folderID) else { return }
+        bookmarkPulse += 1
+        if !quietly, !bookmarksOpen {
+            showBookmarkNotice(.saved(made.id), duration: 4.4)
+        }
+    }
+
+    func removeBookmark(_ id: Bookmark.ID) {
+        guard let removed = bookmarks.remove(id) else { return }
+        showBookmarkNotice(.removed(removed), duration: 5.0)
+    }
+
+    func restoreBookmark(_ removed: Bookmarks.Removed) {
+        bookmarks.restore(removed)
+        dismissBookmarkNotice()
+        bookmarkPulse += 1
+    }
+
+    func showBookmarkNotice(_ notice: BookmarkNotice, duration: TimeInterval = 4.4) {
+        bookmarkNoticeTimer?.cancel()
+        bookmarkNoticeHeld = false
+        withAnimation(Motion.settle) { bookmarkNotice = notice }
+        scheduleBookmarkNoticeDismiss(after: duration)
+    }
+
+    func holdBookmarkNotice(_ hold: Bool) {
+        bookmarkNoticeHeld = hold
+        if hold {
+            bookmarkNoticeTimer?.cancel()
+            bookmarkNoticeTimer = nil
+        } else if bookmarkNotice != nil {
+            scheduleBookmarkNoticeDismiss(after: 2.6)
+        }
+    }
+
+    func refreshBookmarkNoticeTimer() {
+        guard bookmarkNotice != nil, !bookmarkNoticeHeld else { return }
+        scheduleBookmarkNoticeDismiss(after: 3.2)
+    }
+
+    func dismissBookmarkNotice() {
+        bookmarkNoticeTimer?.cancel()
+        bookmarkNoticeTimer = nil
+        bookmarkNoticeHeld = false
+        if bookmarkNotice != nil {
+            withAnimation(Motion.settle) { bookmarkNotice = nil }
+        }
+    }
+
+    private func scheduleBookmarkNoticeDismiss(after seconds: TimeInterval) {
+        bookmarkNoticeTimer?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, !self.bookmarkNoticeHeld else { return }
+                withAnimation(Motion.settle) { self.bookmarkNotice = nil }
+            }
+        }
+        bookmarkNoticeTimer = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
     /// Another browser's bookmarks, folders and all — and, behind them, the
@@ -2209,6 +2289,7 @@ final class Browser: NSObject, ObservableObject {
     func pickBookmark(_ url: URL) {
         bookmarking = false
         bookmarksOpen = false
+        dismissBookmarkNotice()
         visit(url)
     }
 
