@@ -2281,13 +2281,29 @@ final class Browser: NSObject, ObservableObject {
         }
     }
 
-    /// A bookmark, or a page from a list of them: into the tab you are on,
-    /// the way every bookmarks bar has ever worked — into a new one with ⌘
-    /// held, or when the one you are on is busy playing in the float.
+    /// A bookmark, opened as a normal tab: an empty ordinary tab takes the page
+    /// rather than staying behind as a blank one; otherwise the bookmark gets a
+    /// new normal tab of its own, leaving Essentials, pinned tabs, and loaded
+    /// pages untouched. Holding ⌘ opens it in a background tab (or foreground
+    /// with ⌘⇧, following the ⌘-click setting).
     func visit(_ url: URL) {
-        let apart = NSApp.currentEvent?.modifierFlags.contains(.command) ?? false
-        if let active, !apart, !active.floating {
-            active.go(to: url)
+        let mods = NSApp.currentEvent?.modifierFlags ?? []
+        if mods.contains(.command) {
+            let foreground = mods.contains(.shift) != prefs.commandClickFront
+            if foreground {
+                open(url, foreground: true, from: active)
+            } else {
+                openBehind(url, from: active)
+            }
+            return
+        }
+        if let active, active.place == .loose, active.group == nil, active.isBlank, !active.bench, !active.floating {
+            let page = Browser.page(url)
+            if Browser.extensionConfiguration(for: page) != nil {
+                replaceBlank(active, with: page)
+            } else {
+                active.go(to: page)
+            }
             editing = false
             typed = ""
         } else {

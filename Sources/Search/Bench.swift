@@ -1049,19 +1049,34 @@ final class Bench: ObservableObject {
             guard let url = (request["url"] as? String).flatMap(Address.url(from:)) else { answer(["error": "bookmark needs a url"]); return }
             // "new": into a new tab, whose page has yet to be built.
             if request["new"] as? Bool == true { browser.newTab() }
-            guard let tab = browser.active else { answer(["error": "no tab to open it in"]); return }
+            guard let before = browser.active else { answer(["error": "no tab to open it in"]); return }
             browser.bookmarksOpen = true
-            let built = tab.built != nil
+            let built = before.built != nil
             var loading: Double?
             let start = CACurrentMediaTime()
-            let watch = tab.$loading.first(where: { $0 }).sink { _ in loading = (CACurrentMediaTime() - start) * 1000 }
+            var watch: AnyCancellable? = before.$loading.first(where: { $0 }).sink { _ in loading = (CACurrentMediaTime() - start) * 1000 }
             browser.pickBookmark(url)
             let returned = (CACurrentMediaTime() - start) * 1000
+            let target = browser.active ?? before
+            if target.id != before.id {
+                watch?.cancel()
+                if target.loading {
+                    loading = returned
+                } else {
+                    watch = target.$loading.first(where: { $0 }).sink { _ in loading = (CACurrentMediaTime() - start) * 1000 }
+                }
+            }
+            let place: String = switch target.place {
+            case .essential: "essential"
+            case .kept: "kept"
+            case .loose: "loose"
+            }
             Bench.whenResting(since: start) { rested in
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-                    watch.cancel()
+                    watch?.cancel()
                     answer(["returned": returned, "loading": loading ?? -1, "rested": rested,
-                            "viewWasBuilt": built, "listStillOpen": browser.bookmarksOpen, "sameTab": browser.active?.id == tab.id])
+                            "viewWasBuilt": built, "listStillOpen": browser.bookmarksOpen,
+                            "sameTab": target.id == before.id, "place": place])
                 }
             }
 

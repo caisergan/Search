@@ -1487,15 +1487,17 @@ struct BookmarkContextMenu: View {
             Button("Open All in Tabs (\(urls.count))") {
                 browser.bookmarksOpen = false
                 browser.bookmarking = false
+                browser.dismissBookmarkNotice()
                 for url in urls { browser.open(url, foreground: false) }
             }
             .disabled(urls.isEmpty)
         } else if let text = node.url, let url = URL(string: text) {
             Button("Open") { browser.pickBookmark(url) }
-            Button("Open in New Tab") {
+            Button("Open in Background Tab") {
                 browser.bookmarksOpen = false
                 browser.bookmarking = false
-                browser.open(url, foreground: true)
+                browser.dismissBookmarkNotice()
+                browser.openBehind(url, from: browser.active)
             }
             Button("Copy Address") {
                 NSPasteboard.general.clearContents()
