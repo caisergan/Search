@@ -46,7 +46,12 @@ struct Bookmark: Codable, Identifiable, Hashable {
 @MainActor
 final class Bookmarks: ObservableObject {
     @Published private(set) var roots: [Bookmark] = [] {
-        didSet { cachedPlaces = nil }
+        didSet {
+            cachedPlaces = nil
+            cachedFolders = nil
+            cachedCount = nil
+            cachedSites = nil
+        }
     }
 
     /// Where a bookmark sits in the tree.
@@ -86,7 +91,13 @@ final class Bookmarks: ObservableObject {
     var isEmpty: Bool { roots.isEmpty }
 
     /// How many sites, folders included.
-    var count: Int { Bookmarks.count(roots) }
+    private var cachedCount: Int?
+    var count: Int {
+        if let cachedCount { return cachedCount }
+        let total = Self.count(roots)
+        cachedCount = total
+        return total
+    }
 
     static func count(_ nodes: [Bookmark]) -> Int {
         nodes.reduce(0) { $0 + ($1.isFolder ? count($1.children ?? []) : 1) }
@@ -132,11 +143,31 @@ final class Bookmarks: ObservableObject {
     /// Every folder in the tree, each with how deep it sits — for "move to
     /// folder" lists and the manager's rail, where a folder three deep should
     /// look like it.
-    static func folders(_ nodes: [Bookmark], depth: Int = 0) -> [(node: Bookmark, depth: Int)] {
-        nodes.flatMap { node -> [(Bookmark, Int)] in
-            guard node.isFolder else { return [] }
-            return [(node, depth)] + folders(node.children ?? [], depth: depth + 1)
+    typealias Folder = (node: Bookmark, depth: Int)
+    private var cachedFolders: [Folder]?
+
+    var folders: [Folder] {
+        if let cachedFolders { return cachedFolders }
+        var result: [Folder] = []
+        func collect(_ nodes: [Bookmark], depth: Int) {
+            for node in nodes where node.isFolder {
+                result.append((node, depth))
+                if let children = node.children { collect(children, depth: depth + 1) }
+            }
         }
+        collect(roots, depth: 0)
+        cachedFolders = result
+        return result
+    }
+
+    func destinations(for node: Bookmark) -> [Folder] {
+        let all = folders
+        // Sites can go anywhere. A folder and its descendants occupy
+        // one continuous stretch of the depth-first list.
+        guard node.isFolder, let start = all.firstIndex(where: { $0.node.id == node.id })
+        else { return all }
+        let end = all[(start + 1)...].firstIndex { $0.depth <= all[start].depth } ?? all.endIndex
+        return Array(all[..<start] + all[end...])
     }
 
     // MARK: - reading
@@ -203,19 +234,27 @@ final class Bookmarks: ObservableObject {
         return walk(roots, trail: []) ?? []
     }
 
+    private var cachedSites: [SiteMatch]?
+
     func allSites(in folderID: Bookmark.ID? = nil) -> [SiteMatch] {
-        func collect(_ nodes: [Bookmark], folderName: String?, folderID: Bookmark.ID?) -> [SiteMatch] {
-            nodes.flatMap { node -> [SiteMatch] in
+        if folderID == nil, let cachedSites { return cachedSites }
+        var result: [SiteMatch] = []
+        func collect(_ nodes: [Bookmark], parent: Bookmark?) {
+            for node in nodes {
                 if node.isFolder {
-                    return collect(node.children ?? [], folderName: node.title, folderID: node.id)
+                    collect(node.children ?? [], parent: node)
+                } else {
+                    result.append(SiteMatch(node: node, folderName: parent?.title, folderID: parent?.id))
                 }
-                return [SiteMatch(node: node, folderName: folderName, folderID: folderID)]
             }
         }
         if let folderID, let folder = folder(with: folderID) {
-            return collect(folder.children ?? [], folderName: folder.title, folderID: folder.id)
+            collect(folder.children ?? [], parent: folder)
+        } else {
+            collect(roots, parent: nil)
+            cachedSites = result
         }
-        return collect(roots, folderName: nil, folderID: nil)
+        return result
     }
 
     /// Newest saves first. Bookmarks kept before timestamps existed sit in
@@ -629,7 +668,7 @@ struct BookmarkSavedCapsule: View {
     private func savedBody(_ hit: Bookmarks.Location) -> some View {
         let node = hit.node
         let folderName = hit.parent?.title ?? "Bookmarks"
-        let folders = Bookmarks.folders(bookmarks.roots).filter { !Bookmarks.holds($0.node.id, node) }
+        let folders = bookmarks.destinations(for: node)
 
         if editingTitle {
             HStack(spacing: 8) {
@@ -782,7 +821,7 @@ struct BookmarkInlineEditor: View {
     }
 
     private var folders: [(node: Bookmark, depth: Int)] {
-        Bookmarks.folders(bookmarks.roots).filter { !Bookmarks.holds($0.node.id, node) }
+        bookmarks.destinations(for: node)
     }
 
     private var folderTitle: String {
@@ -1281,7 +1320,7 @@ struct BookmarksDropdown: View {
 
         private func savedRow(_ hit: Bookmarks.Location) -> some View {
             let folderName = hit.parent?.title ?? "Bookmarks"
-            let folders = Bookmarks.folders(bookmarks.roots).filter { !Bookmarks.holds($0.node.id, hit.node) }
+            let folders = bookmarks.destinations(for: hit.node)
             return HStack(spacing: 7) {
                 Image(systemName: "bookmark.fill")
                     .font(.system(size: 11))
@@ -1505,10 +1544,6 @@ struct BookmarkContextMenu: View {
     let node: Bookmark
     let onEdit: () -> Void
 
-    private var moveTargets: [(node: Bookmark, depth: Int)] {
-        Bookmarks.folders(bookmarks.roots).filter { !Bookmarks.holds($0.node.id, node) }
-    }
-
     var body: some View {
         if node.isFolder {
             let urls = Bookmarks.urls(node.children ?? [])
@@ -1537,6 +1572,7 @@ struct BookmarkContextMenu: View {
         Button("Edit…", action: onEdit)
         Menu("Move to") {
             Button("Top Level") { bookmarks.move(node.id, into: nil) }
+            let moveTargets = bookmarks.destinations(for: node)
             if !moveTargets.isEmpty {
                 Divider()
                 ForEach(moveTargets, id: \.node.id) { target in
@@ -1694,7 +1730,7 @@ struct BookmarksPanel: View {
     // MARK: - left rail
 
     private var railView: some View {
-        let folders = Bookmarks.folders(bookmarks.roots)
+        let folders = bookmarks.folders
         return VStack(alignment: .leading, spacing: 2) {
             Text("Bookmarks")
                 .font(.system(size: 13, weight: .semibold))
@@ -1704,7 +1740,7 @@ struct BookmarksPanel: View {
                 .padding(.bottom, 12)
 
             ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 2) {
+                LazyVStack(alignment: .leading, spacing: 2) {
                     RailRow(
                         icon: "bookmark",
                         title: "All Bookmarks",
@@ -2028,7 +2064,7 @@ struct BookmarksPanel: View {
     }
 
     private var bulkBar: some View {
-        let folders = Bookmarks.folders(bookmarks.roots)
+        let folders = bookmarks.folders
         return HStack(spacing: 8) {
             Text("\(selected.count) selected")
                 .font(.system(size: 12, weight: .medium))
