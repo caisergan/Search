@@ -28,6 +28,9 @@ FROM = os.environ.get("SEARCH_MCP_FROM") or ("gemini" if PROFILE == "gemini" els
 
 _state_lock, _stdout_lock, _inflight_lock = threading.RLock(), threading.Lock(), threading.Lock()
 _ctx, _spill_seq = threading.local(), 0
+# Browse workers can wait for audits. Keep log I/O on a separate bounded pool.
+_browse_pool = ThreadPoolExecutor(max_workers=18, thread_name_prefix="search-browse")
+_log_pool = ThreadPoolExecutor(max_workers=36, thread_name_prefix="search-log")
 _inflight: Dict[Any, List[socket.socket]] = {}
 _cancelled: set = set()
 _cancel_events: Dict[Any, threading.Event] = {}
@@ -225,15 +228,26 @@ def _spill(content: str, max_chars: int = DEFAULT_SPILL) -> str:
 
 
 class _SnapshotCache:
-    """Thread-safe diff cache keyed by (tab, filter, selector, viewport_only)."""
+    """Keep differently scoped reads of the same tab independent."""
     def __init__(self) -> None:
         self._lock, self._data = threading.Lock(), {}
-    def _k(self, tab: str, filt: str, sel: str, vp: bool) -> Tuple[str, str, str, bool]:
-        return (str(tab or "__front__"), (filt or "interactive").strip().lower(), (sel or "").strip(), bool(vp))
-    def seed(self, tab: str, url: str, page: str, filt: str = "interactive", sel: str = "", vp: bool = False) -> None:
-        with self._lock: self._data[self._k(tab, filt, sel, vp)] = (url or "", page.splitlines())
-    def diff(self, tab: str, url: str, page: str, filt: str = "interactive", sel: str = "", vp: bool = False) -> str:
-        cur, key = page.splitlines(), self._k(tab, filt, sel, vp)
+
+    @staticmethod
+    def _k(tab: str, options: Dict[str, Any]) -> Tuple[Any, ...]:
+        return (str(tab or "__front__"), options.get("filter") or "interactive",
+                options.get("selector") or "", bool(options.get("viewportOnly")),
+                options.get("coords", True), bool(options.get("compact")),
+                options.get("max"), options.get("depth"))
+
+    def seed(self, tab: str, url: str, page: str, options: Optional[Dict[str, Any]] = None) -> None:
+        options = options or {}
+        if options.get("ref"): return
+        with self._lock: self._data[self._k(tab, options)] = (url or "", page.splitlines())
+
+    def diff(self, tab: str, url: str, page: str, options: Optional[Dict[str, Any]] = None) -> str:
+        options = options or {}
+        if options.get("ref"): return page
+        cur, key = page.splitlines(), self._k(tab, options)
         with self._lock:
             prev = self._data.get(key)
             self._data[key] = (url or "", cur)
@@ -657,9 +671,8 @@ def _format_shot(a: Dict[str, Any], *, action: str = "screenshot", ref: Optional
     return [text(where)] if (not inline or not b64) else [{"type": "image", "data": b64, "mimeType": mime}, text(where)]
 
 
-def _read_page(args: Dict[str, Any], *, tab_id: Optional[str] = None, force_diff: bool = False, default_vp: bool = False, default_spill: int = DEFAULT_SPILL) -> List[Dict[str, Any]]:
+def _page_with_tab(args: Dict[str, Any], *, tab_id: Optional[str] = None, force_diff: bool = False, default_vp: bool = False, default_spill: int = DEFAULT_SPILL) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     req = with_tab({"do": "a.read"}, args, tab_id=tab_id)
-    filt, selector = str(args.get("filter") or "interactive"), str(args.get("selector") or "")
     vp = bool(_pick(args, "viewport_only", "viewportOnly", default=default_vp))
     req.update({k: args[k] for k in ("filter", "ref", "selector") if args.get(k)})
     req.update({k: _int(args[k], k, minimum=0) for k in ("depth", "max") if args.get(k) is not None})
@@ -670,12 +683,16 @@ def _read_page(args: Dict[str, Any], *, tab_id: Optional[str] = None, force_diff
     # Never overwrite current["id"] when tabId was omitted.
     tab_key, url, page = str(a.get("tab") or req.get("id") or "__front__"), str(a.get("url") or ""), str(a.get("page", ""))
     if force_diff or args.get("diff"):
-        rendered = said("a.read", dict(a, page=_snapshots.diff(tab_key, url, page, filt=filt, sel=selector, vp=vp)))
+        rendered = said("a.read", dict(a, page=_snapshots.diff(tab_key, url, page, req)))
     else:
-        _snapshots.seed(tab_key, url, page, filt=filt, sel=selector, vp=vp)
+        _snapshots.seed(tab_key, url, page, req)
         rendered = said("a.read", a)
     cap = _int(_pick(args, "max_chars", "maxChars", default=default_spill), "max_chars", minimum=0)
-    return [text(_spill(rendered, cap) if cap else rendered)]
+    return [text(_spill(rendered, cap) if cap else rendered)], a.get("tab") or req.get("id")
+
+
+def _read_page(args: Dict[str, Any], *, tab_id: Optional[str] = None, force_diff: bool = False, default_vp: bool = False, default_spill: int = DEFAULT_SPILL) -> List[Dict[str, Any]]:
+    return _page_with_tab(args, tab_id=tab_id, force_diff=force_diff, default_vp=default_vp, default_spill=default_spill)[0]
 
 
 def _get_page_text(args: Dict[str, Any], *, tab_id: Optional[str] = None, force_mode: Optional[str] = None, default_spill: int = DEFAULT_SPILL) -> List[Dict[str, Any]]:
@@ -709,9 +726,34 @@ def _read_network(args: Dict[str, Any], *, tab_id: Optional[str] = None, default
 
 
 def _audit(args: Dict[str, Any], *, tab_id: Optional[str] = None, default_spill: int = DEFAULT_SPILL) -> str:
-    page_txt = _read_page(args, tab_id=tab_id, default_spill=0)[0]["text"]
-    con_txt, con_n = _read_console({"onlyErrors": True, "limit": 50, "tabId": args.get("tabId")}, tab_id=tab_id, default_spill=0)
-    net_txt, net_n = _read_network({"onlyFailed": True, "limit": 50, "tabId": args.get("tabId")}, tab_id=tab_id, default_spill=0)
+    target = tab_id or tab_of(args)
+    rid = getattr(_ctx, "req_id", None)
+
+    def log(kind: str) -> Tuple[str, int]:
+        previous = getattr(_ctx, "req_id", None)
+        _ctx.req_id = rid
+        try:
+            flag = "onlyErrors" if kind == "console" else "onlyFailed"
+            return _read_log(kind, {flag: True, "limit": 50}, tab_id=target, default_spill=0)
+        finally:
+            _ctx.req_id = previous
+
+    blocks = None
+    # With no session tab the page reply provides the actual front tab ID.
+    if not target:
+        blocks, target = _page_with_tab(args, tab_id="", default_spill=0)
+        if not target: raise Refused("audit: missing tab ID in page reply")
+    console = _log_pool.submit(log, "console")
+    network = _log_pool.submit(log, "network")
+    try:
+        if blocks is None:
+            blocks = _read_page(args, tab_id=target, default_spill=0)
+    finally:
+        # Let both log requests finish before closing a temporary tab.
+        _wait_futures((console, network))
+    page_txt = blocks[0]["text"]
+    con_txt, con_n = console.result()
+    net_txt, net_n = network.result()
     out = f"{page_txt}\n\n--- Console errors ({con_n}) ---\n{con_txt}\n\n--- Failed requests ({net_n}) ---\n{net_txt}"
     cap = _int(_pick(args, "max_chars", "maxChars", default=default_spill), "max_chars", minimum=0)
     return _spill(out, cap) if cap else out
@@ -771,7 +813,12 @@ def _browse_one(url: str, args: Dict[str, Any], *, mode: str, keep_open: bool, d
     prev_rid, tid = getattr(_ctx, "req_id", None), None
     if rid is not None: _ctx.req_id = rid
     try:
-        tid = _open_tab(url, private=bool(args.get("private")), mobile=bool(args.get("mobile"))).get("id")
+        opened = _open_tab(url, private=bool(args.get("private")), mobile=bool(args.get("mobile")))
+        tid = opened.get("id")
+        if opened.get("failure"):
+            if keep_open and tid:
+                with _state_lock: current["id"] = tid
+            raise Refused((f"tabId: {tid} " if keep_open and tid else "") + str(opened["failure"]))
         if not tid: raise Refused("a.open did not return a tab id")
         if args.get("wait") is not None:
             if not isinstance(args["wait"], dict): raise Refused("wait must be an object")
@@ -791,6 +838,8 @@ def _browse_one(url: str, args: Dict[str, Any], *, mode: str, keep_open: bool, d
         elif mode == "audit": blocks = [text(_audit(args, tab_id=tid, default_spill=default_spill))]
         elif mode in ("shot", "capture"): blocks = _shot(args, tab_id=tid, capture=(mode == "capture"), action=mode, default_inline=True, default_spill=default_spill)
         else: raise Refused(f"browse: unknown mode “{mode}”")
+        if opened.get("timeout"):
+            blocks.append(text("(still loading)"))
         if keep_open:
             with _state_lock: current["id"] = tid
             if blocks and blocks[-1].get("type") == "text": blocks[-1] = text(f"tabId: {tid}\n{blocks[-1]['text']}")
@@ -817,14 +866,26 @@ def _browse(args: Dict[str, Any], *, default_vp: bool = False, default_spill: in
             except Exception as exc:
                 return u, f"Error: {exc}", None, False
 
-        with ThreadPoolExecutor(max_workers=max(1, min(12, workers, len(urls)))) as ex:
-            results = list(ex.map(_one, urls))
+        # Limit concurrency per caller and share the process-wide worker budget.
+        jobs = iter(enumerate(urls))
+        lock = threading.Lock()
+        results = [None] * len(urls)
+
+        def slot() -> None:
+            while not _is_cancelled(rid):
+                with lock: job = next(jobs, None)
+                if job is None: return
+                index, target = job
+                results[index] = _one(target)
+
+        futures = [_browse_pool.submit(slot) for _ in range(min(workers, len(urls)))]
+        for future in futures: future.result()
         if _is_cancelled(rid):
             raise Refused("request cancelled")
         sections = [f"=== [{i}/{len(results)}] {u}{(f' (tabId: {tid})' if keep_open and tid else '')} ===\n{txt}" for i, (u, txt, tid, _) in enumerate(results, 1)]
         cap = _int(_pick(args, "max_chars", "maxChars", default=default_spill), "max_chars", minimum=0)
         joined = "\n\n".join(sections)
-        return [text(_spill(joined, cap) if cap else joined)], not any(r[3] for r in results)
+        return [text(_spill(joined, cap) if cap else joined)], not all(r[3] for r in results)
     if not isinstance(url, str) or not url.strip():
         raise Refused("browse requires 'url' or 'urls'")
     return _browse_one(url, args, mode=mode, keep_open=keep_open, default_vp=default_vp, default_spill=default_spill)[0], False
@@ -872,7 +933,7 @@ def _run_batch(
                 if cur_tab == cid: cur_tab = None
                 if opened_id == cid: opened_id = None
         if s["do"] == "a.read" and "page" in r:
-            _snapshots.seed(str(r.get("tab") or cur_tab or "__front__"), str(r.get("url") or ""), str(r["page"]), filt=str(s.get("filter") or "interactive"), sel=str(s.get("selector") or ""), vp=bool(s.get("viewportOnly")))
+            _snapshots.seed(str(r.get("tab") or cur_tab or "__front__"), str(r.get("url") or ""), str(r["page"]), s)
         if s["do"] in ("a.shot", "a.capture"): _collect_img(r)
 
     final_tab, stopped = (str(a["tab"]) if a.get("tab") else cur_tab), a.get("stopped")
@@ -883,7 +944,7 @@ def _run_batch(
             if obs in ("shot", "capture"): _collect_img(obs_data); obs_txt = plain("a.capture" if obs == "capture" else "a.shot", obs_data)
             elif obs == "diff" and "page" in obs_data: obs_txt = _snapshots.diff(str(obs_data.get("tab") or final_tab or "__front__"), str(obs_data.get("url") or ""), str(obs_data["page"]))
             elif "page" in obs_data:
-                _snapshots.seed(str(obs_data.get("tab") or final_tab or "__front__"), str(obs_data.get("url") or ""), str(obs_data["page"]), vp=(obs == "viewport"))
+                _snapshots.seed(str(obs_data.get("tab") or final_tab or "__front__"), str(obs_data.get("url") or ""), str(obs_data["page"]), {"viewportOnly": obs == "viewport"})
                 obs_txt = str(obs_data["page"])
             else: obs_txt = plain("a.text", obs_data) if "text" in obs_data else json.dumps(obs_data, ensure_ascii=False)
         elif not has_stopped and final_tab not in closed_tabs and not (closed_tabs and final_tab is None):
@@ -1267,6 +1328,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 _cancel(None)
                 _wait_futures(still, timeout=0.5)
         pool.shutdown(wait=False, cancel_futures=True)
+        _browse_pool.shutdown(wait=False, cancel_futures=True)
+        _log_pool.shutdown(wait=False, cancel_futures=True)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ class _StubBenchServer:
         self.tabs: Dict[str, Dict[str, Any]] = {}
         self.pages: Dict[str, str] = {}
         self.fail_read_urls: set = set()
+        self.fail_open_urls: set = set()
         self.hang_verbs: Dict[str, float] = {}
         self.hang_count, self.hang_target = 0, 1
         self.tab_seq, self.js_result, self.hold_after_reply = 0, {"answer": 42}, False
@@ -81,6 +82,8 @@ class _StubBenchServer:
                 self.tab_seq += 1
                 tid = f"t{self.tab_seq}"
                 self.tabs[tid] = {"id": tid, "url": req["url"], "title": f"Title {tid}", "bench": True, "shy": bool(req.get("private"))}
+                if req["url"] in self.fail_open_urls:
+                    return {"id": tid, "failure": "navigation failed"}
                 return {"ok": True, "id": tid, "url": req["url"], "title": f"Title {tid}", "shy": bool(req.get("private"))}
             if verb == "a.close":
                 self.tabs.pop(req.get("id"), None)
@@ -316,6 +319,53 @@ class SearchMcpTests(unittest.TestCase):
             b_cap = cli.call("browse", {"url": "https://c.test", "mode": "capture"})
             self.assertEqual(b_cap["content"][0]["data"], CAP_IMG_B64)
             self.assertEqual(len(self.stub.tabs), 0)
+        finally:
+            cli.close()
+
+    def test_browse_surfaces_single_and_partial_navigation_failures(self) -> None:
+        self.stub.fail_open_urls.add("https://bad.test")
+        for profile, tool in (("gemini", "web_browse"), ("full", "browse")):
+            cli = _McpProc(self.stub.path, "--profile", profile)
+            try:
+                for args in ({"url": "https://bad.test"}, {"urls": ["https://bad.test", "https://ok.test"]}):
+                    result = cli.call(tool, args)
+                    self.assertTrue(result.get("isError"))
+                    body = result["content"][0]["text"]
+                    self.assertIn("navigation failed", body)
+                    if "urls" in args:
+                        self.assertLess(body.index("navigation failed"), body.index("link Home"))
+                    self.assertFalse(self.stub.tabs)
+            finally:
+                cli.close()
+
+    def test_audit_pins_front_tab_and_propagates_cancellation(self) -> None:
+        cli = _McpProc(self.stub.path, "--profile", "gemini")
+        try:
+            cli.call("web_inspect", {"what": "audit"})
+            logs = [r for r in self.stub.requests if r["do"] in ("a.console", "a.network")]
+            self.assertEqual([r.get("id") for r in logs], ["user_front", "user_front"])
+            self.stub.hang_verbs = {"a.console": 5, "a.network": 5, "a.read": 5}
+            self.stub.hang_target = 3
+            cli.send({"jsonrpc": "2.0", "id": 80, "method": "tools/call",
+                      "params": {"name": "web_inspect", "arguments": {"what": "audit", "tabId": "t1"}}})
+            self.assertTrue(self.stub.hang_entered.wait(2))
+            cli.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 80}})
+            self.assertTrue(cli._q.get(timeout=2)["result"]["isError"])
+        finally:
+            cli.close()
+
+    def test_read_options_preserve_page_baseline(self) -> None:
+        cli = _McpProc(self.stub.path, "--profile", "full")
+        try:
+            key = "t1|interactive||False"
+            self.stub.pages[key] = "original"
+            cli.call("read_page", {"tabId": "t1"})
+            for opts in ({"max": 1}, {"ref": "r1"}, {"coords": False}, {"depth": 1}, {"compact": True}):
+                self.stub.pages[key] = "partial"
+                cli.call("read_page", opts)
+                self.stub.pages[key] = "original"
+                result = cli.call("read_page", {"diff": True})
+                self.assertIn("unchanged: 1", result["content"][0]["text"])
         finally:
             cli.close()
 
