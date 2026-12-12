@@ -73,6 +73,8 @@ final class Browser: NSObject, ObservableObject {
     @Published var bookmarksOpen = false {
         didSet { if bookmarksOpen { dismissBookmarkNotice() } }
     }
+    /// The translation popover anchored to the sidebar address pill.
+    @Published var translationOpen = false
     /// Incremented when a page is saved, so the bookmark door gives a subtle pulse.
     @Published var bookmarkPulse = 0
     /// Optional bookmark to open directly in inline-edit mode when the popover appears.
@@ -201,7 +203,12 @@ final class Browser: NSObject, ObservableObject {
 
     /// The address field, raised over a page by ⌘L. A blank tab shows it
     /// without being asked — there is nothing else for that tab to show.
-    @Published var editing = false { didSet { if !editing { opening = false } } }
+    @Published var editing = false {
+        didSet {
+            if editing { translationOpen = false }
+            if !editing { opening = false }
+        }
+    }
     /// The field is up over the page for a tab that doesn't exist yet (the
     /// new tab over the page, in Settings): where it goes opens one, and
     /// Escape leaves nothing behind.
@@ -1831,6 +1838,7 @@ final class Browser: NSObject, ObservableObject {
         // A peek is over the tab it was opened from; another tab puts it away.
         if peekTab != nil, tab.id != activeID { closePeek() }
         cancelTabEdit()
+        translationOpen = false
         summoning = false
         suggesting = nil
         guard tab.id != activeID else { return }
@@ -1848,7 +1856,11 @@ final class Browser: NSObject, ObservableObject {
         // opens the moment you look at it — and only if there was nothing to
         // wake is this the other case, one whose page quietly died while you
         // were elsewhere, which revive() checks for on its own.
-        if !tab.wake() { tab.revive() }
+        let woke = tab.wake()
+        if !woke {
+            tab.revive()
+            Translator.shared.tabActivated(tab, browser: self)
+        }
         rememberSession()
         editing = false
         typed = ""
@@ -2632,7 +2644,9 @@ final class Browser: NSObject, ObservableObject {
         // The title may still be the last page's; it is put right as the
         // page sets its own (see retitle).
         tab.onMovedInPlace = { [weak self] tab, from, to in
-            guard let self, !tab.shy, !tab.bench, History.key(for: from) != History.key(for: to) else { return }
+            guard let self, History.key(for: from) != History.key(for: to) else { return }
+            Translator.shared.movedInPlace(tab, browser: self)
+            guard !tab.shy, !tab.bench else { return }
             history.record(to, title: tab.title)
         }
 
