@@ -194,7 +194,7 @@ struct BookmarksBar: View {
                     openFolder()
                 } else if let text = node.url, let url = URL(string: text) {
                     closeFolder()
-                    browser.visit(url)
+                    browser.pickBookmark(url)
                 }
             } label: {
                 HStack(spacing: 6) {
@@ -333,7 +333,7 @@ private struct BarFolderPopover: View {
                                         withAnimation(still ? Motion.quick : Motion.glide) { trail.append(node.id) }
                                     } else if let text = node.url, let url = URL(string: text) {
                                         close()
-                                        browser.visit(url)
+                                        browser.pickBookmark(url)
                                     }
                                 },
                                 edit: {
