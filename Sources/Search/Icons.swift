@@ -17,20 +17,47 @@ final class Favicons {
     /// that host can put it on at once.
     var arrived: ((String, NSImage) -> Void)?
 
-    private var memory: [String: NSImage] = [:]
+    // Tabs retain their displayed icons independently of this lookup cache.
+    private let memory: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 256
+        cache.totalCostLimit = 8 * 1024 * 1024
+        return cache
+    }()
     private var busy: Set<String> = []
-    private var missing: Set<String> = []
-    /// Keys with no file on disk, as far as `known` has looked.
-    private var absent: Set<String> = []
+    private let missing = Favicons.misses()
+    private let absent = Favicons.misses()
 
-    private static var folder: URL { Store.folder.appendingPathComponent("icons", isDirectory: true) }
-    private static func file(_ key: String) -> URL { folder.appendingPathComponent(key + ".png") }
+    private static func misses() -> NSCache<NSString, NSNumber> {
+        let cache = NSCache<NSString, NSNumber>()
+        cache.countLimit = 4096
+        return cache
+    }
+
+    private func remember(_ image: NSImage, for key: String) {
+        absent.removeObject(forKey: key as NSString)
+        let cost = image.representations.reduce(0) { $0 + $1.pixelsWide * $1.pixelsHigh * 4 }
+        memory.setObject(image, forKey: key as NSString, cost: max(64 * 64 * 4, cost))
+    }
+
+    func releaseCache() {
+        memory.removeAllObjects()
+        absent.removeAllObjects()
+    }
+
+    private let folder: URL
+
+    init(folder: URL = Store.folder.appendingPathComponent("icons", isDirectory: true)) {
+        self.folder = folder
+    }
+
+    private func file(_ key: String) -> URL { folder.appendingPathComponent(key + ".png") }
 
     /// Whether the chrome is dark right now. A site that declares an icon
     /// for `prefers-color-scheme: dark` is asked for that one, and it is
     /// kept apart from the light one, so switching looks switches icons.
     static var dark: Bool {
-        NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        NSApp?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
     }
 
     /// The name an icon is kept under: the host, with a suffix for the dark
@@ -45,21 +72,21 @@ final class Favicons {
     }
 
     private func known(_ key: String) -> NSImage? {
-        if let hit = memory[key] { return hit }
+        if let hit = memory.object(forKey: key as NSString) { return hit }
         // A host with no icon on disk is looked for there once, not on every
         // line of every list that shows it: the History panel asked for two
         // thousand of them each time it drew. One that arrives later goes
         // into `memory`, which is asked first.
-        if absent.contains(key) { return nil }
-        guard let image = NSImage(contentsOf: Favicons.file(key)) else {
-            absent.insert(key)
+        if absent.object(forKey: key as NSString) != nil { return nil }
+        guard let image = NSImage(contentsOf: file(key)) else {
+            absent.setObject(true, forKey: key as NSString)
             return nil
         }
-        memory[key] = image
+        remember(image, for: key)
         return image
     }
 
-    private static func fresh(_ key: String) -> Bool {
+    private func fresh(_ key: String) -> Bool {
         guard let stamp = try? file(key).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
         else { return false }
         return Date().timeIntervalSince(stamp) < 7 * 86_400
@@ -68,7 +95,7 @@ final class Favicons {
     /// The look changed: every tab puts on the icon that goes with it, and
     /// asks again for one where the site may have a variant not yet seen.
     func relook(_ tabs: [Tab]) {
-        missing = []
+        missing.removeAllObjects()
         for tab in tabs {
             guard let host = tab.address?.host()?.lowercased() else { continue }
             tab.icon = cached(host)
@@ -80,8 +107,8 @@ final class Favicons {
     /// kept as if the site had handed it over, unless one is already here.
     func adopt(_ data: Data, for host: String) async {
         guard cached(host) == nil, let image = await Favicons.square(data) else { return }
-        memory[host] = image
-        Favicons.keep(image, for: host)
+        remember(image, for: host)
+        keep(image, for: host)
         arrived?(host, image)
     }
 
@@ -96,11 +123,11 @@ final class Favicons {
         // Fresh and right for this look: nothing to do. In the dark, a fresh
         // light icon is not enough on its own — the site may offer a dark
         // one that has never been asked for — so the page is asked.
-        if Favicons.fresh(Favicons.key(host, dark: dark)), let known = known(Favicons.key(host, dark: dark)) {
+        if fresh(Favicons.key(host, dark: dark)), let known = known(Favicons.key(host, dark: dark)) {
             tab.icon = known
             return
         }
-        guard !busy.contains(host), !missing.contains(host) else { return }
+        guard !busy.contains(host), missing.object(forKey: host as NSString) == nil else { return }
         busy.insert(host)
 
         tab.web.evaluateQuietly(Favicons.probe, in: .page) { [weak self, weak tab] answer, _ in
@@ -112,7 +139,7 @@ final class Favicons {
                 let key = Favicons.key(host, dark: wantDark)
                 // No dark variant here after all, and the ordinary one is
                 // fresh: it is the one to wear.
-                if !wantDark, Favicons.fresh(key), let known = self.known(key) {
+                if !wantDark, self.fresh(key), let known = self.known(key) {
                     tab?.icon = known
                     self.busy.remove(host)
                     return
@@ -152,14 +179,14 @@ final class Favicons {
                   data.count > 60, data.count < 2_000_000
             else { continue }
             guard let image = await Favicons.square(data) else { continue }
-            memory[key] = image
-            if !shy { Favicons.keep(image, for: key) }
+            remember(image, for: key)
+            if !shy { keep(image, for: key) }
             arrived?(host, image)
             return
         }
-        // Not asked again this session: hammering a site for an icon it
+        // Remember recent failures: hammering a site for an icon it
         // doesn't have is exactly the kind of thing a quiet browser doesn't do.
-        missing.insert(host)
+        missing.setObject(true, forKey: host as NSString)
     }
 
     /// Decoded and drawn into a square off the main thread — an .ico can hold
@@ -187,16 +214,18 @@ final class Favicons {
         }.value
     }
 
-    private static func keep(_ image: NSImage, for key: String) {
+    private func keep(_ image: NSImage, for key: String) {
         guard let tiff = image.tiffRepresentation,
               let rep = NSBitmapImageRep(data: tiff),
               let png = rep.representation(using: .png, properties: [:])
         else { return }
-        let folder = Favicons.folder
-        let file = Favicons.file(key)
-        DispatchQueue.global(qos: .utility).async {
+        let folder = self.folder
+        let file = self.file(key)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try? png.write(to: file, options: .atomic)
+            guard (try? png.write(to: file, options: .atomic)) != nil else { return }
+            // An eviction during the write may have cached a disk miss.
+            DispatchQueue.main.async { self?.absent.removeObject(forKey: key as NSString) }
         }
     }
 

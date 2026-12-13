@@ -97,6 +97,8 @@ extension Browser {
         source.setEventHandler { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, let event = self.pressure?.data else { return }
+                Tab.releasePreviews()
+                Favicons.shared.releaseCache()
                 let critical = event.contains(.critical)
                 self.sleepIdle(within: critical ? 0 : 5 * 60, urgent: critical)
             }
