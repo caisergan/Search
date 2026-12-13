@@ -45,14 +45,19 @@ final class Favicons {
         absent.removeAllObjects()
     }
 
-    private static var folder: URL { Store.folder.appendingPathComponent("icons", isDirectory: true) }
-    private static func file(_ key: String) -> URL { folder.appendingPathComponent(key + ".png") }
+    private let folder: URL
+
+    init(folder: URL = Store.folder.appendingPathComponent("icons", isDirectory: true)) {
+        self.folder = folder
+    }
+
+    private func file(_ key: String) -> URL { folder.appendingPathComponent(key + ".png") }
 
     /// Whether the chrome is dark right now. A site that declares an icon
     /// for `prefers-color-scheme: dark` is asked for that one, and it is
     /// kept apart from the light one, so switching looks switches icons.
     static var dark: Bool {
-        NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        NSApp?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
     }
 
     /// The name an icon is kept under: the host, with a suffix for the dark
@@ -73,7 +78,7 @@ final class Favicons {
         // thousand of them each time it drew. One that arrives later goes
         // into `memory`, which is asked first.
         if absent.object(forKey: key as NSString) != nil { return nil }
-        guard let image = NSImage(contentsOf: Favicons.file(key)) else {
+        guard let image = NSImage(contentsOf: file(key)) else {
             absent.setObject(true, forKey: key as NSString)
             return nil
         }
@@ -81,7 +86,7 @@ final class Favicons {
         return image
     }
 
-    private static func fresh(_ key: String) -> Bool {
+    private func fresh(_ key: String) -> Bool {
         guard let stamp = try? file(key).resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
         else { return false }
         return Date().timeIntervalSince(stamp) < 7 * 86_400
@@ -118,7 +123,7 @@ final class Favicons {
         // Fresh and right for this look: nothing to do. In the dark, a fresh
         // light icon is not enough on its own — the site may offer a dark
         // one that has never been asked for — so the page is asked.
-        if Favicons.fresh(Favicons.key(host, dark: dark)), let known = known(Favicons.key(host, dark: dark)) {
+        if fresh(Favicons.key(host, dark: dark)), let known = known(Favicons.key(host, dark: dark)) {
             tab.icon = known
             return
         }
@@ -134,7 +139,7 @@ final class Favicons {
                 let key = Favicons.key(host, dark: wantDark)
                 // No dark variant here after all, and the ordinary one is
                 // fresh: it is the one to wear.
-                if !wantDark, Favicons.fresh(key), let known = self.known(key) {
+                if !wantDark, self.fresh(key), let known = self.known(key) {
                     tab?.icon = known
                     self.busy.remove(host)
                     return
@@ -214,13 +219,13 @@ final class Favicons {
               let rep = NSBitmapImageRep(data: tiff),
               let png = rep.representation(using: .png, properties: [:])
         else { return }
-        let folder = Favicons.folder
-        let file = Favicons.file(key)
-        DispatchQueue.global(qos: .utility).async {
+        let folder = self.folder
+        let file = self.file(key)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             guard (try? png.write(to: file, options: .atomic)) != nil else { return }
             // An eviction during the write may have cached a disk miss.
-            DispatchQueue.main.async { self.absent.removeObject(forKey: key as NSString) }
+            DispatchQueue.main.async { self?.absent.removeObject(forKey: key as NSString) }
         }
     }
 

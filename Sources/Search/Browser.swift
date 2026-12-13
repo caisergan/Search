@@ -930,6 +930,7 @@ final class Browser: NSObject, ObservableObject {
     /// up and its page on the way before any of them takes a turn.
     func wakePinned() {
         startupLoads?.cancel()
+        startupLoads = nil
         let load = prefs.startLoad
         guard load != .none else { return }
         let space = spaceID
@@ -964,6 +965,12 @@ final class Browser: NSObject, ObservableObject {
                 }
             } catch { /* Switched spaces. */ }
         }
+    }
+
+    /// Drop pending startup-load state for a space whose parked tabs were discarded.
+    func forgetStartupLoads(for discarded: [Tab], space: UUID) {
+        pinnedWoken.remove(space)
+        pinnedWaking.subtract(discarded.map(\.id))
     }
 
     /// Pin as a line in the column, at the end of the others.
@@ -1148,9 +1155,9 @@ final class Browser: NSObject, ObservableObject {
         }
         let back = closed.pages.map { page -> Tab in
             let tab = Tab()
-            prepare(tab)
             tab.restore(url: page.url, title: page.title, name: page.name, memory: page.memory)
             tab.group = home
+            prepare(tab)
             return tab
         }
         tabs = Browser.ordered(tabs + back, groups: groups, freeFirst: freeFirst)
@@ -2438,9 +2445,9 @@ final class Browser: NSObject, ObservableObject {
         var unpinnedOffset = 0
         for page in found {
             let tab = Tab()
-            prepare(tab)
             tab.restore(url: page.url, title: page.title)
             tab.kept = page.pinned
+            prepare(tab)
             if page.pinned {
                 tabs.insert(tab, at: block(.kept).upperBound)
             } else {
@@ -2553,6 +2560,8 @@ final class Browser: NSObject, ObservableObject {
     /// Another space's row put on screen in place of this one (see
     /// Spaces.swift) — empty, for one that restores its own.
     func showRow(_ row: [Tab], active: Tab.ID?, groups: [TabGroup] = []) {
+        startupLoads?.cancel()
+        startupLoads = nil
         closedGroups = []
         editingGroup = nil
         self.groups = groups

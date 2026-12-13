@@ -272,7 +272,9 @@ extension Browser {
     func deleteSpace(_ id: UUID) {
         guard id != Space.firstID, let at = spaces.firstIndex(where: { $0.id == id }) else { return }
         if spaceID == id { switchSpace(to: Space.firstID) }
-        for tab in parked.removeValue(forKey: id)?.tabs ?? [] { tab.close() }
+        let removed = parked.removeValue(forKey: id)?.tabs ?? []
+        forgetStartupLoads(for: removed, space: id)
+        for tab in removed { tab.close() }
         let shared = spaces[at].sharesSignIns == true
         spaces.remove(at: at)
         Spaces.write(spaces)
@@ -286,7 +288,10 @@ extension Browser {
     /// case they are turned on again.
     func leaveSpaces() {
         enter(Space.firstID)
-        for (_, row) in parked { for tab in row.tabs { tab.close() } }
+        for (space, row) in parked {
+            forgetStartupLoads(for: row.tabs, space: space)
+            for tab in row.tabs { tab.close() }
+        }
         parked = [:]
     }
 }

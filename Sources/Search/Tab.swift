@@ -586,8 +586,30 @@ final class Tab: ObservableObject, Identifiable {
     // A quick run through the tabs needs only the first cover. Don't queue
     // full-page captures behind one another while WebKit is still drawing.
     private static var capturingCover = false
+    private static var captureGeneration: UInt64 = 0
     private static var lastCapture = -Double.infinity
     private struct WeakTab { weak var tab: Tab? }
+
+    /// Claims the single in-flight cover capture slot, returning a token that
+    /// expires automatically if a wedged page stalls WebKit's snapshot.
+    static func beginCoverCapture(now: Double = CACurrentMediaTime(), timeout: TimeInterval = 5) -> UInt64? {
+        guard !capturingCover, now - lastCapture >= 0.25 else { return nil }
+        capturingCover = true
+        captureGeneration &+= 1
+        let token = captureGeneration
+        lastCapture = now
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
+            if captureGeneration == token { capturingCover = false }
+        }
+        return token
+    }
+
+    @discardableResult
+    static func finishCoverCapture(_ token: UInt64) -> Bool {
+        guard captureGeneration == token, capturingCover else { return false }
+        capturingCover = false
+        return true
+    }
 
     /// Drop only replaceable previews, leaving the visible cover and
     /// every sleeping page's interaction state alone.
@@ -600,19 +622,16 @@ final class Tab: ObservableObject, Identifiable {
     /// Leaving the screen: the picture, taken from what is there now.
     func left() {
         guard let built, built.onStage, !isBlank, pending == nil, cover == nil else { return }
-        let now = CACurrentMediaTime()
-        guard !Tab.capturingCover, now - Tab.lastCapture >= 0.25 else { return }
-        Tab.capturingCover = true
-        Tab.lastCapture = now
+        guard let token = Tab.beginCoverCapture() else { return }
         let departure = Date()
         leftAt = departure
         let shot = WKSnapshotConfiguration()
         shot.afterScreenUpdates = false
         built.takeSnapshot(with: shot) { [weak self] image, _ in
             MainActor.assumeIsolated {
-                // A return, discard or later departure invalidates this image.
-                Tab.capturingCover = false
-                guard let self, let image, self.leftAt == departure else { return }
+                // A return, discard, timeout or later departure invalidates this image.
+                guard Tab.finishCoverCapture(token),
+                      let self, let image, self.leftAt == departure else { return }
                 self.lastSeen = image
                 Tab.pictured.removeAll { $0.tab == nil || $0.tab === self }
                 Tab.pictured.append(WeakTab(tab: self))
