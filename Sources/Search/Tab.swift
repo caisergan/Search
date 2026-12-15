@@ -1204,6 +1204,7 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
         web.allowsBackForwardNavigationGestures = false
         Swipe.calm(web)
         web.onPull = { [weak self] pull in self?.pull = pull }
+        web.swipeTab = self
         web.leave = leave
         web.onTouch = { [weak self] in self?.uncover() }
         web.onMenuClosed = { [weak self] in self?.popupGesture.menuClosed() }
@@ -2802,6 +2803,7 @@ final class Tab: ObservableObject, Identifiable, HandsKeysBack {
         }
         web.onMenuClosed = nil
         web.onPull = nil
+        web.swipeTab = nil
         web.leave = nil
         web.onTouch = nil
         web.onKeys = nil
@@ -3448,6 +3450,15 @@ final class PageView: WKWebView {
 
     /// Told where a sideways swipe has got to, and nil when there is none.
     var onPull: ((Pull?) -> Void)?
+    // Search keeps some steps (such as History → web) outside WebKit.
+    weak var swipeTab: Tab?
+    var canSwipeBack: Bool { canGoBack || swipeTab?.canGoBack == true }
+
+    func swipeBack() {
+        guard canSwipeBack else { return }
+        if let swipeTab { swipeTab.back() } else { goBack() }
+    }
+
     /// What a swipe back means with nothing to go back to, where it means
     /// anything: a small window's first page was, a step back, no window at
     /// all (see Little.swift). Nil everywhere else, where back there does
@@ -4083,7 +4094,7 @@ final class PageView: WKWebView {
                 // heard taking it (#1219); never for one that starts up or
                 // down, the scrolling it would cost (armSwipe).
                 if !listening, abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY),
-                   canGoBack || canGoForward || leave != nil {
+                   canSwipeBack || canGoForward || leave != nil {
                     listening = true
                     armSwipe(keep: 2)
                 }
@@ -4100,10 +4111,13 @@ final class PageView: WKWebView {
                     return
                 }
                 back = sideways > 0
+                // Losing history while the page answers must never turn
+                // a swipe that meant Back into a request to close.
+                beganLeaving = back && !canSwipeBack && leave != nil
                 // Nowhere to go that way, or the page was scrolling sideways
                 // a moment ago: nothing to show, and nothing more to read
                 // from this gesture.
-                if refused || (back ? !canGoBack && leave == nil : !canGoForward) {
+                if refused || (back ? !canSwipeBack && leave == nil : !canGoForward) {
                     spent = true
                     return
                 }
@@ -4146,12 +4160,16 @@ final class PageView: WKWebView {
     }
 
     /// Back from the first page, where that means leaving.
-    private var leaves: Bool { back && !canGoBack && leave != nil }
+    private var beganLeaving = false
+    private var leaves: Bool { beganLeaving && !canSwipeBack && leave != nil }
 
     /// Not from inside the event: leaving closes the window this view is in,
     /// and the page with it.
     private func leaveSoon() {
-        DispatchQueue.main.async { [weak self] in self?.leave?() }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !canSwipeBack else { return }
+            leave?()
+        }
     }
 
     /// Only the distance in the direction it set off in. Past the origin the
@@ -4281,7 +4299,7 @@ final class PageView: WKWebView {
         } else if leaves {
             leaveSoon()
         } else if back {
-            afterTheBounce { [weak self] in self?.goBack() }
+            afterTheBounce { [weak self] in self?.swipeBack() }
         } else {
             afterTheBounce { [weak self] in self?.goForward() }
         }
