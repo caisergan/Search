@@ -47,6 +47,26 @@ final class SwipeBackClosesTests: XCTestCase {
         return tab
     }
 
+    func testSwipeReturnsToHistoryBeforeLeavingLinkTab() async throws {
+        let a = tab("A")
+        let link = tab("L", from: a)
+        browser.showRow([a, link], active: link.id)
+        browser.prepare(link)
+        link.show(InternalPage(.history))
+        link.go(to: try XCTUnwrap(URL(string: "about:blank")))
+        let web = link.web
+        for _ in 0..<200 {
+            if link.canGoBack { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertNotNil(web.leave)
+        XCTAssertFalse(web.canGoBack)
+        XCTAssertTrue(web.canSwipeBack)
+        web.swipeBack()
+        XCTAssertEqual(link.page, InternalPage(.history))
+        XCTAssertEqual(browser.activeID, link.id)
+    }
+
     func testLinkTabIsArmed() {
         let a = tab("A")
         let link = tab("L", from: a)
