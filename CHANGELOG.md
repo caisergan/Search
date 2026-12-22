@@ -52,6 +52,7 @@ in [ROADMAP.md](ROADMAP.md).
 
 ### Fixed
 
+- Other apps' ⌥ shortcuts — a screenshot, a clipboard history — no longer go dead while Claude works in a sign-in page. A password field with the focus in one of Claude's tabs turned on macOS's Secure Input, which hides the keyboard from every other app, and kept it on for up to a minute after Claude's last use of the tab. Those pages now let go of it at once; a password you type yourself is protected as before.
 - Search reuses the bookmark folder list, loads General settings as you scroll, and trims large history files on the background writer. The site icon cache now has a memory budget.
 - Typing in the address field with a long history or many bookmarks does less work per key. Search reuses the bookmark index, keeps just the best suggestions, picks the last eight pages for the History menu, and reuses the order of the full list as you narrow a search.
 - Large tab groups take less work to draw and close. Background tabs no longer wait for a window when Search starts, and sleeping tabs share a limited cache of previews.

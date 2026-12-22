@@ -1,4 +1,5 @@
 import AppKit
+import WebKit
 
 // Where a page waits while its tab isn't the one on screen.
 //
@@ -109,6 +110,13 @@ enum Backstage {
 /// Agent.engage). Only what asks the window itself hears it: AppKit's key
 /// window, where your keys go, is still yours.
 ///
+/// Which WebKit doesn't know: a password field with the focus in a key window
+/// has it turn on macOS's Secure Input, so that no other app sees what is
+/// typed. Nothing you type goes to a room, and Secure Input is the whole
+/// Mac's: with a page Claude had left at a sign-in, ⌥ shortcuts of other apps
+/// went dead for as long as the room said it was key. So a room has WebKit
+/// let go of it (see letGo).
+///
 /// It stays off every screen whatever moves it. Nothing here does; AppKit and
 /// macOS have, and a room on a screen is a strip of some page across the top
 /// of the desktop that takes clicks meant for what is under it.
@@ -117,7 +125,42 @@ final class Room: NSWindow {
     static let away = NSPoint(x: -20000, y: -20000)
 
     var claimsKey = false
-    override var isKeyWindow: Bool { claimsKey || super.isKeyWindow }
+    override var isKeyWindow: Bool {
+        guard claimsKey else { return super.isKeyWindow }
+        // WebKit asks this each time just before it turns Secure Input on,
+        // whatever led to it: a click, the page's own focus(), the room
+        // becoming key. Once it has, it is told to let go.
+        if !lettingGo {
+            lettingGo = true
+            DispatchQueue.main.async { [weak self] in self?.letGo() }
+        }
+        return true
+    }
+
+    private var lettingGo = false
+
+    /// Secure Input off again, by WebKit itself: it is counted, and WebKit
+    /// keeps its own part of the count, so turning it off behind its back
+    /// would leave a password you are typing elsewhere in Search in the open.
+    /// Told the room is no longer key, WebKit turns off what it turned on;
+    /// by the time it looks at whether the page is in use, the room is key
+    /// again, and the page sees no change.
+    private func letGo() {
+        defer { lettingGo = false }
+        guard claimsKey, contentView?.subviews.contains(where: Room.secures) == true else { return }
+        claimsKey = false
+        NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: self)
+        claimsKey = true
+    }
+
+    /// Whether WebKit has Secure Input on for this page. It says so only
+    /// through a name outside its public framework, asked for before use.
+    static func secures(_ page: NSView) -> Bool {
+        let get = NSSelectorFromString("_secureEventInputEnabledForTesting")
+        guard page is WKWebView, page.responds(to: get) else { return false }
+        typealias Getter = @convention(c) (AnyObject, Selector) -> Bool
+        return unsafeBitCast(page.method(for: get), to: Getter.self)(page, get)
+    }
 
     override init(contentRect: NSRect, styleMask style: NSWindow.StyleMask, backing backingStoreType: NSWindow.BackingStoreType, defer flag: Bool) {
         super.init(contentRect: contentRect, styleMask: style, backing: backingStoreType, defer: flag)
